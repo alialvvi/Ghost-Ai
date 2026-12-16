@@ -1,0 +1,36 @@
+GHOST AI — Build, Signing & Installation Guide
+=============================================
+
+1. Verified APK Metadata (GHOST_AI_TEST_BUILD.apk)
+--------------------------------------------------
+- Package / applicationId: com.ghostai.assistant
+- Version: 1.0 (versionCode 1)
+- Minimum Android SDK: 26 (Android 8.0+)
+- Target SDK: 36
+- Signature Status: TEST BUILD (debug-signed with Android Debug Certificate, SHA-1: 04015dd5f6bc26fa006c6f6fc3e30609aef85522, APK Signature Scheme v2 verified).
+- Release Build Verification: :app:assembleRelease compiled Kotlin, DEX, ProGuard/R8, and passed lintVitalRelease; :app:packageRelease requires your private upload keystore (`my-upload-key.jks` + KEYSTORE_PATH / STORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD).
+
+2. Supported Ways to Install on Your Android Phone
+--------------------------------------------------
+Because direct chat attachment downloads of binary .apk files are not supported by the browser UI:
+- Option A (AI Studio File Explorer): Open the `APK_DOWNLOAD` folder in the AI Studio code explorer, download `GHOST_AI_TEST_BUILD.apk` (or export the project ZIP, which includes `APK_DOWNLOAD/GHOST_AI_TEST_BUILD.apk`), transfer to your Android 8.0+ phone, and tap to install ("Install unknown apps" enabled for your file manager).
+- Option B (AI Studio Settings Menu): Export APK/AAB directly from the AI Studio Settings menu.
+- Option C (USB ADB on Local Computer):
+  `adb install -r APK_DOWNLOAD/GHOST_AI_TEST_BUILD.apk`
+
+3. Enabling Email/Password Sign-In in Firebase Console
+------------------------------------------------------
+Google Sign-In (Credential Manager) is pre-provisioned in `google-services.json`.
+To activate Email/Password registration, verification, login, and password resets in Firebase Console:
+1. Open Firebase Console for project `gen-lang-client-0004426558`.
+2. Go to Authentication -> Sign-in method -> Email/Password -> Enable -> Save.
+
+4. Signing a Production Release APK (`:app:assembleRelease`)
+----------------------------------------------------------
+Do NOT use `debug.keystore` for Play Store or production distribution:
+1. Generate a private upload keystore:
+   `keytool -genkey -v -keystore my-upload-key.jks -keyalg RSA -keysize 2048 -validity 10000 -alias upload`
+2. Configure environment variables (`KEYSTORE_PATH`, `STORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`) or place `my-upload-key.jks` in the project root.
+3. Add your release keystore SHA-1 / SHA-256 fingerprints to Firebase Console -> Project Settings -> Android app (`com.ghostai.assistant`), and download an updated `google-services.json`.
+4. Ensure a valid reCAPTCHA Enterprise site key (`recaptcha_site_key`) is configured for Firebase App Check in release builds.
+5. Run `./gradlew :app:assembleRelease`.

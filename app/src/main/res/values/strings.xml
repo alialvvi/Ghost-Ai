@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">GHOST AI</string>
+    <string name="accessibility_service_description">GHOST AI Accessibility Automation Engine reads visible UI elements on your explicit command, provides numbered element badges, and performs user-approved taps, scrolling, typing, and navigation.</string>
+    <string name="notification_listener_description">GHOST AI Notification Reader surfaces incoming notifications for Morning Briefing, Driving Focus, and voice replies when you enable access.</string>
+    <string name="shortcut_voice_short">Ghost Voice</string>
+    <string name="shortcut_voice_long">Activate Ghost Voice Assistant</string>
+    <string name="shortcut_chat_short">AI Chat</string>
+    <string name="shortcut_chat_long">Open GHOST AI Chat</string>
+    <string name="shortcut_camera_short">Camera AI</string>
+    <string name="shortcut_camera_long">Launch Camera Intelligence</string>
+    <string name="shortcut_commands_short">Commands</string>
+    <string name="shortcut_commands_long">Open Phone Command Center</string>
+    <string name="tile_voice_label">Ghost Voice</string>
+    <string name="tile_vision_label">Ghost Vision</string>
+</resources>

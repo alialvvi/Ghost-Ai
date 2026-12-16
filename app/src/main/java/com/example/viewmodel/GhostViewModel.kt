@@ -1,0 +1,1432 @@
+package com.example.viewmodel
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Build
+import android.util.Log
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.ai.GhostAiRepository
+import com.example.automation.*
+import com.example.comms.*
+import com.example.data.local.*
+import com.example.data.preferences.GhostPreferencesRepository
+import com.example.data.preferences.GhostSettings
+import com.example.data.preferences.LanguageMode
+import com.example.data.remote.GhostCloudRepository
+import com.example.macros.MacroEngine
+import com.example.macros.MacroExecutionReport
+import com.example.overlay.CompanionCommandHandler
+import com.example.overlay.CompanionOrbState
+import com.example.overlay.GhostCompanionBus
+import com.example.overlay.GhostOverlayService
+import com.example.permissions.BackgroundOperationStatus
+import com.example.permissions.GhostPermissionCatalog
+import com.example.permissions.GhostPermissionItem
+import com.example.reminders.ReminderScheduler
+import com.example.security.BackupVerificationResult
+import com.example.security.EncryptedBackupManager
+import com.example.security.GhostBackupPayload
+import com.example.vision.ScreenCaptureService
+import com.example.voice.GhostVoiceEngine
+import com.example.voice.GhostVoiceService
+import com.example.voice.MaleVoiceOption
+import com.example.workspaces.DocumentVaultEngine
+import com.example.workspaces.ImportedDocument
+import com.example.workspaces.MarketDataService
+import com.example.workspaces.MarketSnapshot
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
+
+private const val TAG = "GhostViewModel"
+
+sealed interface AiStreamState {
+    data object Idle : AiStreamState
+    data object Loading : AiStreamState
+    data class Streaming(val partialText: String) : AiStreamState
+    data class Error(val message: String) : AiStreamState
+}
+
+sealed interface PendingSensitiveAction {
+    data class Call(val target: String) : PendingSensitiveAction
+    data class WhatsApp(val target: String, val message: String) : PendingSensitiveAction
+    data class Sms(val target: String, val message: String) : PendingSensitiveAction
+    data class RunMacro(val macro: MacroEntity) : PendingSensitiveAction
+}
+
+data class StudyFlashcard(val front: String, val back: String)
+data class StudyQuizQuestion(
+    val question: String,
+    val options: List<String>,
+    val correctIndex: Int,
+    val explanation: String
+)
+
+data class StudyPackUi(
+    val topic: String,
+    val summary: String,
+    val flashcards: List<StudyFlashcard>,
+    val quiz: List<StudyQuizQuestion>,
+    val studyPlanSteps: List<String>
+)
+
+data class MarketingCalendarDay(val day: String, val channel: String, val deliverable: String)
+data class MarketingCampaignUi(
+    val campaignName: String,
+    val targetAudience: String,
+    val hooks: List<String>,
+    val captions: List<String>,
+    val calendarDays: List<MarketingCalendarDay>,
+    val reportSummary: String
+)
+
+class GhostViewModel(
+    private val appContext: Context,
+    private val userId: String
+) : ViewModel() {
+
+    val database = GhostDatabase.getInstance(appContext)
+    val prefsRepo = GhostPreferencesRepository(appContext)
+    val cloudRepo = GhostCloudRepository(appContext)
+    val aiRepo = GhostAiRepository(appContext)
+    val voiceEngine = GhostVoiceEngine(appContext)
+    val phoneControl = PhoneControlEngine(appContext)
+    val comms = CommunicationsManager(appContext)
+    val macroEngine = MacroEngine(phoneControl, comms, voiceEngine, database)
+
+    val settings: StateFlow<GhostSettings> = prefsRepo.settingsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), GhostSettings())
+
+    val isOnline: StateFlow<Boolean> = aiRepo.isOnline
+
+    val chatSessions: StateFlow<List<ChatSessionEntity>> = database.chatDao().observeSessions()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _activeSessionId = MutableStateFlow("default_session")
+    val activeSessionId: StateFlow<String> = _activeSessionId.asStateFlow()
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val activeMessages: StateFlow<List<ChatMessageEntity>> = _activeSessionId
+        .flatMapLatest { sid -> database.chatDao().observeMessages(sid) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _chatStreamState = MutableStateFlow<AiStreamState>(AiStreamState.Idle)
+    val chatStreamState: StateFlow<AiStreamState> = _chatStreamState.asStateFlow()
+
+    val memories: StateFlow<List<MemoryFactEntity>> = database.memoryDao().observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val notes: StateFlow<List<NoteEntity>> = database.noteDao().observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val tasks: StateFlow<List<TaskEntity>> = database.taskDao().observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val reminders: StateFlow<List<ReminderEntity>> = database.reminderDao().observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val macros: StateFlow<List<MacroEntity>> = database.macroDao().observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val automationLogs: StateFlow<List<AutomationLogEntity>> = database.macroDao().observeLogs()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val codingSessions: StateFlow<List<CodingSessionEntity>> = database.workspaceDao().observeCodingSessions()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val wikiEntries: StateFlow<List<WikiEntryEntity>> = database.workspaceDao().observeWikiEntries()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val diagnosticLogs: StateFlow<List<DiagnosticLogEntity>> = database.workspaceDao().observeDiagnostics()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    // Live Service & Voice States
+    val isListening: StateFlow<Boolean> = voiceEngine.isListening
+    val isSpeaking: StateFlow<Boolean> = voiceEngine.isSpeaking
+    val ttsReady: StateFlow<Boolean> = voiceEngine.ttsReady
+    val voiceRms: StateFlow<Float> = voiceEngine.rmsDb
+    val partialTranscript: StateFlow<String> = voiceEngine.partialTranscript
+    val availableMaleVoices: StateFlow<List<MaleVoiceOption>> = voiceEngine.availableMaleVoices
+    val hasVerifiedMaleVoice: StateFlow<Boolean> = voiceEngine.hasVerifiedMaleVoice
+    val activeVoiceName: StateFlow<String> = voiceEngine.activeVoiceName
+    val voiceError: StateFlow<String?> = voiceEngine.voiceError
+    val handsFreeServiceRunning: StateFlow<Boolean> = GhostVoiceService.isRunning
+    val accessibilityConnected: StateFlow<Boolean> = GhostAccessibilityService.isConnected
+    val accessibilityNodes: StateFlow<List<AccessibleUiNode>> = GhostAccessibilityService.screenNodes
+    val notificationListenerConnected: StateFlow<Boolean> = GhostNotificationListenerService.isConnected
+    val activeNotifications: StateFlow<List<CapturedNotification>> = GhostNotificationListenerService.notifications
+    val screenCaptureActive: StateFlow<Boolean> = ScreenCaptureService.isActive
+    val latestScreenBitmap: StateFlow<Bitmap?> = ScreenCaptureService.latestFrame
+    val overlayRunning: StateFlow<Boolean> = GhostOverlayService.isRunning
+    val torchEnabled: StateFlow<Boolean> = phoneControl.torchEnabled
+
+    // UI transient feedback states
+    private val _pendingSensitiveAction = MutableStateFlow<PendingSensitiveAction?>(null)
+    val pendingSensitiveAction: StateFlow<PendingSensitiveAction?> = _pendingSensitiveAction.asStateFlow()
+
+    private val _statusBanner = MutableStateFlow<String?>(null)
+    val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
+
+    private val _lastMacroReport = MutableStateFlow<MacroExecutionReport?>(null)
+    val lastMacroReport: StateFlow<MacroExecutionReport?> = _lastMacroReport.asStateFlow()
+
+    // Vision / Camera / Workspace AI outputs
+    private val _visionOutput = MutableStateFlow("")
+    val visionOutput: StateFlow<String> = _visionOutput.asStateFlow()
+
+    private val _visionBusy = MutableStateFlow(false)
+    val visionBusy: StateFlow<Boolean> = _visionBusy.asStateFlow()
+
+    private val _cameraOutput = MutableStateFlow("")
+    val cameraOutput: StateFlow<String> = _cameraOutput.asStateFlow()
+
+    private val _cameraBusy = MutableStateFlow(false)
+    val cameraBusy: StateFlow<Boolean> = _cameraBusy.asStateFlow()
+
+    private val _lastCapturedPhoto = MutableStateFlow<Bitmap?>(null)
+    val lastCapturedPhoto: StateFlow<Bitmap?> = _lastCapturedPhoto.asStateFlow()
+
+    // Workspace States
+    private val _codingOutput = MutableStateFlow("")
+    val codingOutput: StateFlow<String> = _codingOutput.asStateFlow()
+
+    private val _codingBusy = MutableStateFlow(false)
+    val codingBusy: StateFlow<Boolean> = _codingBusy.asStateFlow()
+
+    private val _studyPack = MutableStateFlow<StudyPackUi?>(null)
+    val studyPack: StateFlow<StudyPackUi?> = _studyPack.asStateFlow()
+
+    private val _studyBusy = MutableStateFlow(false)
+    val studyBusy: StateFlow<Boolean> = _studyBusy.asStateFlow()
+
+    private val _studyError = MutableStateFlow<String?>(null)
+    val studyError: StateFlow<String?> = _studyError.asStateFlow()
+
+    private val _importedDocument = MutableStateFlow<ImportedDocument?>(null)
+    val importedDocument: StateFlow<ImportedDocument?> = _importedDocument.asStateFlow()
+
+    private val _documentSummary = MutableStateFlow("")
+    val documentSummary: StateFlow<String> = _documentSummary.asStateFlow()
+
+    private val _documentBusy = MutableStateFlow(false)
+    val documentBusy: StateFlow<Boolean> = _documentBusy.asStateFlow()
+
+    private val _marketSnapshot = MutableStateFlow<MarketSnapshot?>(null)
+    val marketSnapshot: StateFlow<MarketSnapshot?> = _marketSnapshot.asStateFlow()
+
+    private val _marketResearch = MutableStateFlow("")
+    val marketResearch: StateFlow<String> = _marketResearch.asStateFlow()
+
+    private val _marketBusy = MutableStateFlow(false)
+    val marketBusy: StateFlow<Boolean> = _marketBusy.asStateFlow()
+
+    private val _marketingCampaign = MutableStateFlow<MarketingCampaignUi?>(null)
+    val marketingCampaign: StateFlow<MarketingCampaignUi?> = _marketingCampaign.asStateFlow()
+
+    private val _marketingBusy = MutableStateFlow(false)
+    val marketingBusy: StateFlow<Boolean> = _marketingBusy.asStateFlow()
+
+    private val _visualScanOutput = MutableStateFlow("")
+    val visualScanOutput: StateFlow<String> = _visualScanOutput.asStateFlow()
+
+    private val _visualScanBusy = MutableStateFlow(false)
+    val visualScanBusy: StateFlow<Boolean> = _visualScanBusy.asStateFlow()
+
+    private val _permissions = MutableStateFlow<List<GhostPermissionItem>>(emptyList())
+    val permissions: StateFlow<List<GhostPermissionItem>> = _permissions.asStateFlow()
+
+    private val _backgroundStatus = MutableStateFlow(GhostPermissionCatalog.evaluateBackgroundOperation(appContext))
+    val backgroundStatus: StateFlow<BackgroundOperationStatus> = _backgroundStatus.asStateFlow()
+
+    private val _backupVerification = MutableStateFlow<BackupVerificationResult?>(null)
+    val backupVerification: StateFlow<BackupVerificationResult?> = _backupVerification.asStateFlow()
+
+    private val _cloudSyncState = MutableStateFlow("Idle")
+    val cloudSyncState: StateFlow<String> = _cloudSyncState.asStateFlow()
+
+    private val _geminiDiagState = MutableStateFlow<com.example.ai.GeminiDiagnosticResult?>(null)
+    val geminiDiagState: StateFlow<com.example.ai.GeminiDiagnosticResult?> = _geminiDiagState.asStateFlow()
+
+    private val _geminiDiagBusy = MutableStateFlow(false)
+    val geminiDiagBusy: StateFlow<Boolean> = _geminiDiagBusy.asStateFlow()
+
+    fun runGeminiDiagnosticTest() {
+        viewModelScope.launch {
+            _geminiDiagBusy.value = true
+            val res = aiRepo.pingGemini(settings.value.aiModel)
+            _geminiDiagState.value = res
+            logDiagnostic(
+                level = if (res.success) "INFO" else "ERROR",
+                component = "GeminiDiag",
+                message = "${res.modelUsed} (${res.latencyMs}ms): ${res.detail}"
+            )
+            _geminiDiagBusy.value = false
+        }
+    }
+
+    private val companionHandler = object : CompanionCommandHandler {
+        override fun onStartListeningFromCompanion() {
+            startVoiceListening()
+        }
+
+        override fun onStopListeningFromCompanion() {
+            stopVoiceListening()
+            interruptVoiceSpeaking()
+        }
+
+        override fun onToggleMicMuteFromCompanion() {
+            toggleMicMute()
+        }
+    }
+
+    init {
+        GhostCompanionBus.loadSavedState(appContext)
+        GhostCompanionBus.registerHandler(companionHandler)
+
+        viewModelScope.launch {
+            ensureDefaultSession()
+            macroEngine.ensureBuiltInPresetsSeeded()
+            refreshPermissions()
+            logDiagnostic("INFO", "Core", "GHOST AI Engine initialized for user ${userId.take(8)} on API ${Build.VERSION.SDK_INT}.")
+        }
+
+        viewModelScope.launch {
+            settings.collectLatest { cfg ->
+                GhostCompanionBus.setMicMuted(appContext, cfg.micMuted)
+                voiceEngine.applyVoiceConfiguration(
+                    languageMode = cfg.languageMode,
+                    pitch = cfg.voicePitch,
+                    rate = cfg.voiceRate,
+                    preferredVoiceName = cfg.preferredMaleVoiceName
+                )
+            }
+        }
+
+        viewModelScope.launch {
+            combine(
+                voiceEngine.isListening,
+                voiceEngine.isSpeaking,
+                _chatStreamState,
+                voiceEngine.voiceError
+            ) { listening, speaking, stream, err ->
+                when {
+                    !err.isNullOrBlank() -> Triple(CompanionOrbState.ERROR, "Voice error", err)
+                    listening -> Triple(CompanionOrbState.LISTENING, "Listening...", null)
+                    stream is AiStreamState.Loading || stream is AiStreamState.Streaming -> Triple(CompanionOrbState.THINKING, "Thinking...", null)
+                    stream is AiStreamState.Error -> Triple(CompanionOrbState.ERROR, "AI error", stream.message)
+                    speaking -> Triple(CompanionOrbState.SPEAKING, "Speaking...", null)
+                    settings.value.micMuted -> Triple(CompanionOrbState.IDLE, "Microphone muted", null)
+                    else -> Triple(CompanionOrbState.IDLE, "Ready • Tap orb for controls", null)
+                }
+            }.collectLatest { (orbState, status, error) ->
+                GhostCompanionBus.updateState(orbState, status, error)
+            }
+        }
+
+        viewModelScope.launch {
+            voiceEngine.rmsDb.collectLatest { rms ->
+                GhostCompanionBus.updateRms(rms)
+            }
+        }
+
+        viewModelScope.launch {
+            voiceEngine.partialTranscript.collectLatest { partial ->
+                if (partial.isNotBlank()) GhostCompanionBus.updateTranscript(partial)
+            }
+        }
+
+        // Observe Cloud Sync updates only while signed in with matching UID
+        startCloudListenersIfEnabled()
+    }
+
+    private fun startCloudListenersIfEnabled() {
+        val currentUid = Firebase.auth.currentUser?.uid
+        if (currentUid.isNullOrBlank() || currentUid != userId) return
+
+        viewModelScope.launch {
+            cloudRepo.observeMemories()
+                .catch { e ->
+                    if (e is CancellationException && generateSequence<Throwable>(e) { it.cause }.none { it is com.google.firebase.firestore.FirebaseFirestoreException }) {
+                        throw e
+                    }
+                    logDiagnostic("WARN", "CloudSync", "Memory sync listener: ${e.message}")
+                }
+                .collect { remote ->
+                    remote.forEach { item ->
+                        database.memoryDao().upsert(
+                            MemoryFactEntity(
+                                id = item.id,
+                                category = item.category,
+                                title = item.title,
+                                content = item.content,
+                                tagsCsv = item.tags.joinToString(", "),
+                                createdAt = item.createdAt?.toDate()?.time ?: System.currentTimeMillis(),
+                                updatedAt = item.updatedAt?.toDate()?.time ?: System.currentTimeMillis()
+                            )
+                        )
+                    }
+                }
+        }
+
+        viewModelScope.launch {
+            cloudRepo.observeNotes()
+                .catch { e ->
+                    if (e is CancellationException && generateSequence<Throwable>(e) { it.cause }.none { it is com.google.firebase.firestore.FirebaseFirestoreException }) throw e
+                    logDiagnostic("WARN", "CloudSync", "Notes sync listener: ${e.message}")
+                }
+                .collect { remote ->
+                    remote.forEach { item ->
+                        database.noteDao().upsert(
+                            NoteEntity(
+                                id = item.id,
+                                title = item.title,
+                                content = item.content,
+                                pinned = item.pinned,
+                                createdAt = item.createdAt?.toDate()?.time ?: System.currentTimeMillis(),
+                                updatedAt = item.updatedAt?.toDate()?.time ?: System.currentTimeMillis()
+                            )
+                        )
+                    }
+                }
+        }
+
+        viewModelScope.launch {
+            cloudRepo.observeTasks()
+                .catch { e ->
+                    if (e is CancellationException && generateSequence<Throwable>(e) { it.cause }.none { it is com.google.firebase.firestore.FirebaseFirestoreException }) throw e
+                    logDiagnostic("WARN", "CloudSync", "Tasks sync listener: ${e.message}")
+                }
+                .collect { remote ->
+                    remote.forEach { item ->
+                        database.taskDao().upsert(
+                            TaskEntity(
+                                id = item.id,
+                                title = item.title,
+                                notes = item.notes,
+                                completed = item.completed,
+                                priority = item.priority,
+                                dueAtMillis = item.dueAtMillis,
+                                createdAt = item.createdAt?.toDate()?.time ?: System.currentTimeMillis(),
+                                updatedAt = item.updatedAt?.toDate()?.time ?: System.currentTimeMillis()
+                            )
+                        )
+                    }
+                }
+        }
+    }
+
+    private suspend fun ensureDefaultSession() {
+        val sessions = database.chatDao().observeSessions().first()
+        if (sessions.isEmpty()) {
+            val defaultSession = ChatSessionEntity(
+                id = "default_session",
+                title = "Primary Command Session",
+                modelName = settings.value.aiModel
+            )
+            database.chatDao().upsertSession(defaultSession)
+        } else {
+            _activeSessionId.value = sessions.first().id
+        }
+    }
+
+    fun createNewChatSession(title: String = "Session ${System.currentTimeMillis() % 1000}") {
+        viewModelScope.launch {
+            val session = ChatSessionEntity(
+                title = title,
+                modelName = settings.value.aiModel
+            )
+            database.chatDao().upsertSession(session)
+            _activeSessionId.value = session.id
+            if (settings.value.cloudSyncEnabled) {
+                cloudRepo.syncChatSession(session)
+            }
+        }
+    }
+
+    fun selectChatSession(sessionId: String) {
+        _activeSessionId.value = sessionId
+    }
+
+    fun deleteChatSession(sessionId: String) {
+        viewModelScope.launch {
+            database.chatDao().deleteMessagesForSession(sessionId)
+            database.chatDao().deleteSession(sessionId)
+            if (settings.value.cloudSyncEnabled) {
+                cloudRepo.deleteDocument("chatSessions", sessionId)
+            }
+            ensureDefaultSession()
+        }
+    }
+
+    fun sendUserMessage(rawInput: String, speakReply: Boolean = settings.value.autoSpeakReplies) {
+        val text = rawInput.trim()
+        if (text.isEmpty()) return
+
+        viewModelScope.launch {
+            val sid = _activeSessionId.value
+            val userMsg = ChatMessageEntity(sessionId = sid, role = "user", content = text)
+            database.chatDao().insertMessage(userMsg)
+
+            val parsed = GhostCommandInterpreter.parse(text)
+            if (parsed !is CommandIntent.GeneralAiQuery) {
+                val handled = executeInterpretedCommand(parsed, sid, speakReply)
+                if (handled) return@launch
+            }
+
+            // Route to Gemini AI Logic with streaming + split-timeout failover
+            _chatStreamState.value = AiStreamState.Loading
+            val cfg = settings.value
+            val history = database.chatDao().getMessagesOnce(sid)
+            val mems = database.memoryDao().getAllOnce()
+
+            if (!isOnline.value) {
+                val offlineMsg = "GHOST AI is currently offline. Local phone controls, Accessibility actions, Notes, Tasks, Memory search, and Encrypted Backup remain active; Gemini cloud reasoning requires an internet connection."
+                database.chatDao().insertMessage(ChatMessageEntity(sessionId = sid, role = "model", content = offlineMsg))
+                _chatStreamState.value = AiStreamState.Idle
+                if (speakReply) voiceEngine.speak(offlineMsg)
+                return@launch
+            }
+
+            try {
+                var finalReply = ""
+                aiRepo.streamChatReply(
+                    modelName = cfg.aiModel,
+                    languageMode = cfg.languageMode,
+                    memories = mems,
+                    history = history.dropLast(1),
+                    userPrompt = text
+                ).collect { accumulated ->
+                    finalReply = accumulated
+                    _chatStreamState.value = AiStreamState.Streaming(accumulated)
+                }
+
+                database.chatDao().insertMessage(
+                    ChatMessageEntity(sessionId = sid, role = "model", content = finalReply)
+                )
+                GhostCompanionBus.updateReply(finalReply)
+                updateSessionPreview(sid, finalReply)
+                _chatStreamState.value = AiStreamState.Idle
+                if (speakReply) voiceEngine.speak(finalReply)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = GhostAiRepository.formatFriendlyError(e)
+                Log.e(TAG, "AI chat failed", e)
+                logDiagnostic("ERROR", "GeminiAI", msg)
+                _chatStreamState.value = AiStreamState.Error(msg)
+                database.chatDao().insertMessage(
+                    ChatMessageEntity(
+                        sessionId = sid,
+                        role = "system",
+                        content = "AI Error: $msg"
+                    )
+                )
+            }
+        }
+    }
+
+    private suspend fun updateSessionPreview(sessionId: String, preview: String) {
+        val current = chatSessions.value.firstOrNull { it.id == sessionId } ?: return
+        val updated = current.copy(
+            lastMessagePreview = preview.take(120),
+            modelName = settings.value.aiModel,
+            updatedAt = System.currentTimeMillis()
+        )
+        database.chatDao().upsertSession(updated)
+        if (settings.value.cloudSyncEnabled) {
+            cloudRepo.syncChatSession(updated)
+        }
+    }
+
+    private suspend fun executeInterpretedCommand(
+        intent: CommandIntent,
+        sessionId: String?,
+        speakReply: Boolean
+    ): Boolean {
+        val outcomeText: String = when (intent) {
+            is CommandIntent.VolumeUp -> phoneControl.volumeUp().message
+            is CommandIntent.VolumeDown -> phoneControl.volumeDown().message
+            is CommandIntent.Mute -> phoneControl.muteVolume().message
+            is CommandIntent.Unmute -> phoneControl.unmuteVolume().message
+            is CommandIntent.SetBrightness -> phoneControl.setBrightnessPercent(intent.percent).message
+            is CommandIntent.SetDnd -> phoneControl.setDoNotDisturb(intent.enabled).message
+            is CommandIntent.SetAutoRotate -> phoneControl.setAutoRotation(intent.enabled).message
+            is CommandIntent.SetRinger -> phoneControl.setRingerMode(intent.mode).message
+            is CommandIntent.WakeScreen -> phoneControl.wakeScreenBriefly().message
+            is CommandIntent.ToggleFlashlight -> phoneControl.toggleFlashlight(intent.enable).message
+            is CommandIntent.OpenApp -> phoneControl.openAppByNameOrPackage(intent.target).message
+            is CommandIntent.OpenDialer -> phoneControl.launchDialer(intent.number).message
+            is CommandIntent.OpenCamera -> phoneControl.launchSystemCamera().message
+            is CommandIntent.TakeScreenshot -> phoneControl.takeScreenshotWithConsent().message
+            is CommandIntent.OpenNotifications -> phoneControl.openNotificationShade().message
+            is CommandIntent.OpenQuickSettings -> phoneControl.openQuickSettings().message
+            is CommandIntent.OpenSettings -> phoneControl.openSettingsPanel(intent.panel).message
+
+            is CommandIntent.Back -> accessibilityCall { it.performBack() } ?: "Accessibility Service not enabled."
+            is CommandIntent.Home -> accessibilityCall { it.performHome() } ?: "Accessibility Service not enabled."
+            is CommandIntent.Recents -> accessibilityCall { it.performRecents() } ?: "Accessibility Service not enabled."
+            is CommandIntent.ScrollDown -> accessibilityCall { it.scrollDown() } ?: "Accessibility Service not enabled."
+            is CommandIntent.ScrollUp -> accessibilityCall { it.scrollUp() } ?: "Accessibility Service not enabled."
+            is CommandIntent.SwipeLeft -> accessibilityCall { it.swipeLeft() } ?: "Accessibility Service not enabled."
+            is CommandIntent.SwipeRight -> accessibilityCall { it.swipeRight() } ?: "Accessibility Service not enabled."
+            is CommandIntent.ClearText -> accessibilityCall { it.clearFocusedText() } ?: "Accessibility Service not enabled."
+            is CommandIntent.DeleteLastWord -> accessibilityCall { it.deleteLastWord() } ?: "Accessibility Service not enabled."
+            is CommandIntent.TypeText -> accessibilityCall { it.typeText(intent.text) } ?: "Accessibility Service not enabled."
+            is CommandIntent.TapText -> accessibilityCall { it.clickByText(intent.target) } ?: "Accessibility Service not enabled."
+            is CommandIntent.TapBadge -> accessibilityCall { it.clickByBadgeNumber(intent.number) } ?: "Accessibility Service not enabled."
+            is CommandIntent.ReadScreen -> GhostAccessibilityService.instance?.readAccessibleScreenText()
+                ?: "Accessibility Service not enabled. Enable it in Permission Manager."
+            is CommandIntent.StopAutomation -> {
+                macroEngine.requestStop()
+                GhostAccessibilityService.instance?.stopAutomation()
+                "Automation halted."
+            }
+
+            is CommandIntent.RememberFact -> {
+                val fact = MemoryFactEntity(
+                    category = MemoryCategory.PERSONAL.name,
+                    title = intent.text.take(48),
+                    content = intent.text,
+                    tagsCsv = "assistant, saved"
+                )
+                saveMemoryFact(fact)
+                "Remembered under Personal memory: \"${intent.text}\""
+            }
+            is CommandIntent.ForgetFact -> {
+                val removed = database.memoryDao().deleteMatching(intent.query)
+                "Removed $removed memory record(s) matching \"${intent.query}\"."
+            }
+            is CommandIntent.SearchMemory -> {
+                val found = database.memoryDao().search(intent.query)
+                if (found.isEmpty()) "No saved facts matched \"${intent.query}\"."
+                else "Found ${found.size} memory fact(s):\n" + found.joinToString("\n") { "• [${it.category}] ${it.title}: ${it.content}" }
+            }
+            is CommandIntent.ShowMemory -> {
+                val all = database.memoryDao().getAllOnce()
+                if (all.isEmpty()) "Your long-term memory is empty."
+                else "Saved Memory (${all.size}):\n" + all.take(10).joinToString("\n") { "• [${it.category}] ${it.title}: ${it.content}" }
+            }
+            is CommandIntent.CreateNote -> {
+                val note = NoteEntity(title = intent.content.take(40), content = intent.content)
+                saveNote(note)
+                "Saved note: \"${note.title}\""
+            }
+            is CommandIntent.CreateTask -> {
+                val task = TaskEntity(title = intent.title)
+                saveTask(task)
+                "Added task: \"${task.title}\""
+            }
+            is CommandIntent.RunMacro -> {
+                val target = macros.value.firstOrNull { it.name.contains(intent.macroName, ignoreCase = true) }
+                if (target != null) {
+                    triggerMacro(target)
+                    "Dispatched macro: ${target.name}"
+                } else {
+                    "Macro \"${intent.macroName}\" not found."
+                }
+            }
+
+            is CommandIntent.ConfirmCall -> {
+                _pendingSensitiveAction.value = PendingSensitiveAction.Call(intent.target)
+                "Confirmation required before calling ${intent.target}."
+            }
+            is CommandIntent.ConfirmWhatsApp -> {
+                _pendingSensitiveAction.value = PendingSensitiveAction.WhatsApp(intent.target, intent.message)
+                "Confirmation required before opening WhatsApp for ${intent.target}."
+            }
+            is CommandIntent.ConfirmSms -> {
+                _pendingSensitiveAction.value = PendingSensitiveAction.Sms(intent.target, intent.message)
+                "Confirmation required before sending SMS to ${intent.target}."
+            }
+            is CommandIntent.SearchWeb -> phoneControl.openWebSearch(intent.query).message
+            is CommandIntent.SearchYouTube -> phoneControl.openYouTubeSearch(intent.query).message
+            CommandIntent.GeneralAiQuery -> return false
+        }
+
+        GhostCompanionBus.updateReply(outcomeText)
+
+        database.macroDao().insertLog(
+            AutomationLogEntity(
+                source = "COMMAND",
+                summary = outcomeText.take(220),
+                status = if (outcomeText.contains("not enabled", true) || outcomeText.contains("panel", true)) "RESTRICTED" else "SUCCESS"
+            )
+        )
+
+        if (sessionId != null) {
+            database.chatDao().insertMessage(
+                ChatMessageEntity(
+                    sessionId = sessionId,
+                    role = "model",
+                    content = outcomeText,
+                    actionSummary = "Command Router"
+                )
+            )
+            updateSessionPreview(sessionId, outcomeText)
+        }
+        _statusBanner.value = outcomeText
+        if (speakReply) voiceEngine.speak(outcomeText)
+        return true
+    }
+
+    private fun accessibilityCall(block: (GhostAccessibilityService) -> Boolean): String? {
+        val svc = GhostAccessibilityService.instance ?: return null
+        val ok = block(svc)
+        return if (ok) "Accessibility action executed." else "Target element or gesture was unavailable on the current screen."
+    }
+
+    fun executeDirectCommand(commandText: String) {
+        viewModelScope.launch {
+            val parsed = GhostCommandInterpreter.parse(commandText)
+            if (parsed is CommandIntent.GeneralAiQuery) {
+                _statusBanner.value = "Use AI Chat for open-ended queries, or enter a device/accessibility command (e.g., 'volume up', 'open settings', 'scroll down')."
+            } else {
+                executeInterpretedCommand(parsed, null, settings.value.autoSpeakReplies)
+            }
+        }
+    }
+
+    fun confirmPendingSensitiveAction() {
+        val pending = _pendingSensitiveAction.value ?: return
+        _pendingSensitiveAction.value = null
+        viewModelScope.launch {
+            when (pending) {
+                is PendingSensitiveAction.Call -> {
+                    _statusBanner.value = comms.initiateCallAfterConfirmation(pending.target).message
+                }
+                is PendingSensitiveAction.WhatsApp -> {
+                    _statusBanner.value = comms.launchWhatsApp(pending.target, pending.message).message
+                }
+                is PendingSensitiveAction.Sms -> {
+                    _statusBanner.value = comms.sendSmsAfterConfirmation(pending.target, pending.message).message
+                }
+                is PendingSensitiveAction.RunMacro -> {
+                    val report = macroEngine.runMacro(pending.macro, settings.value)
+                    _lastMacroReport.value = report
+                    _statusBanner.value = "Completed ${report.macroName}"
+                }
+            }
+        }
+    }
+
+    fun dismissPendingSensitiveAction() {
+        _pendingSensitiveAction.value = null
+    }
+
+    // Voice Controls
+    fun startVoiceListening() {
+        if (settings.value.micMuted || GhostCompanionBus.isMicMuted.value) {
+            val msg = "Microphone is muted in Floating Companion / Voice controls."
+            _statusBanner.value = msg
+            GhostCompanionBus.updateState(CompanionOrbState.ERROR, "Microphone muted", msg)
+            return
+        }
+        voiceEngine.startListening(
+            languageMode = settings.value.languageMode,
+            onFinalResult = { spoken ->
+                val cleaned = stripWakeWord(spoken, settings.value.wakeWord)
+                GhostCompanionBus.updateTranscript(cleaned)
+                sendUserMessage(cleaned, speakReply = true)
+            },
+            onError = { err ->
+                _statusBanner.value = err
+                GhostCompanionBus.updateState(CompanionOrbState.ERROR, "Voice error", err)
+            }
+        )
+    }
+
+    private fun stripWakeWord(input: String, wakeWord: String): String {
+        val trimmed = input.trim()
+        val ww = wakeWord.trim()
+        if (ww.isNotBlank() && trimmed.startsWith(ww, ignoreCase = true)) {
+            return trimmed.drop(ww.length).trim(' ', ',', ':').ifBlank { trimmed }
+        }
+        return trimmed
+    }
+
+    fun stopVoiceListening() = voiceEngine.stopListening()
+    fun interruptVoiceSpeaking() = voiceEngine.interruptSpeaking()
+
+    fun toggleMicMute() {
+        val next = !settings.value.micMuted
+        viewModelScope.launch {
+            prefsRepo.updateSettings { it.copy(micMuted = next) }
+            GhostCompanionBus.setMicMuted(appContext, next)
+            if (next) {
+                voiceEngine.stopListening()
+            }
+            _statusBanner.value = if (next) "Microphone muted." else "Microphone unmuted."
+        }
+    }
+
+    fun toggleScreenOffListening(enable: Boolean) {
+        viewModelScope.launch {
+            prefsRepo.updateSettings { it.copy(screenOffListeningEnabled = enable) }
+            if (enable && !handsFreeServiceRunning.value) {
+                GhostVoiceService.start(appContext, settings.value.wakeWord)
+            }
+            refreshBackgroundStatus()
+        }
+    }
+
+    fun toggleHandsFreeService(enable: Boolean) {
+        viewModelScope.launch {
+            prefsRepo.updateSettings { it.copy(handsFreeListeningEnabled = enable) }
+            if (enable) {
+                GhostVoiceService.start(appContext, settings.value.wakeWord)
+            } else {
+                GhostVoiceService.stop(appContext)
+            }
+            refreshBackgroundStatus()
+        }
+    }
+
+    fun restartVoiceService() {
+        viewModelScope.launch {
+            GhostVoiceService.stop(appContext)
+            prefsRepo.updateSettings { it.copy(handsFreeListeningEnabled = true) }
+            GhostVoiceService.start(appContext, settings.value.wakeWord)
+            _statusBanner.value = "Restarted GHOST Hands-Free Voice Service."
+            refreshBackgroundStatus()
+        }
+    }
+
+    fun toggleOverlayService(enable: Boolean) {
+        viewModelScope.launch {
+            prefsRepo.updateSettings { it.copy(floatingOverlayEnabled = enable) }
+            if (enable) {
+                GhostOverlayService.start(appContext)
+            } else {
+                GhostOverlayService.stop(appContext)
+            }
+            refreshBackgroundStatus()
+        }
+    }
+
+    fun resetOverlayPosition() {
+        GhostCompanionBus.resetPosition(appContext)
+        if (overlayRunning.value) {
+            GhostOverlayService.resetPosition(appContext)
+        }
+        _statusBanner.value = "Floating Companion orb position reset to default."
+    }
+
+    // Memory / Notes / Tasks / Reminders CRUD with optional Cloud Sync
+    fun saveMemoryFact(fact: MemoryFactEntity) {
+        viewModelScope.launch {
+            val updated = fact.copy(updatedAt = System.currentTimeMillis())
+            database.memoryDao().upsert(updated)
+            if (settings.value.cloudSyncEnabled) {
+                _cloudSyncState.value = "Syncing..."
+                val res = cloudRepo.syncMemory(updated)
+                _cloudSyncState.value = if (res.isSuccess) "Synced" else "Local Only (Sync error)"
+            }
+        }
+    }
+
+    fun deleteMemoryFact(id: String) {
+        viewModelScope.launch {
+            database.memoryDao().deleteById(id)
+            if (settings.value.cloudSyncEnabled) {
+                cloudRepo.deleteDocument("memories", id)
+            }
+        }
+    }
+
+    fun saveNote(note: NoteEntity) {
+        viewModelScope.launch {
+            val updated = note.copy(updatedAt = System.currentTimeMillis())
+            database.noteDao().upsert(updated)
+            if (settings.value.cloudSyncEnabled) {
+                cloudRepo.syncNote(updated)
+            }
+        }
+    }
+
+    fun deleteNote(id: String) {
+        viewModelScope.launch {
+            database.noteDao().deleteById(id)
+            if (settings.value.cloudSyncEnabled) {
+                cloudRepo.deleteDocument("notes", id)
+            }
+        }
+    }
+
+    fun saveTask(task: TaskEntity) {
+        viewModelScope.launch {
+            val updated = task.copy(updatedAt = System.currentTimeMillis())
+            database.taskDao().upsert(updated)
+            if (settings.value.cloudSyncEnabled) {
+                cloudRepo.syncTask(updated)
+            }
+        }
+    }
+
+    fun deleteTask(id: String) {
+        viewModelScope.launch {
+            database.taskDao().deleteById(id)
+            if (settings.value.cloudSyncEnabled) {
+                cloudRepo.deleteDocument("tasks", id)
+            }
+        }
+    }
+
+    fun saveReminder(reminder: ReminderEntity) {
+        viewModelScope.launch {
+            val updated = reminder.copy(updatedAt = System.currentTimeMillis())
+            database.reminderDao().upsert(updated)
+            ReminderScheduler.scheduleReminder(appContext, updated)
+            if (settings.value.cloudSyncEnabled) {
+                cloudRepo.syncReminder(updated)
+            }
+        }
+    }
+
+    fun deleteReminder(id: String) {
+        viewModelScope.launch {
+            ReminderScheduler.cancelReminder(appContext, id)
+            database.reminderDao().deleteById(id)
+            if (settings.value.cloudSyncEnabled) {
+                cloudRepo.deleteDocument("reminders", id)
+            }
+        }
+    }
+
+    // Macros
+    fun triggerMacro(macro: MacroEntity) {
+        if (macro.requiresConfirmation && settings.value.confirmSensitiveActions) {
+            _pendingSensitiveAction.value = PendingSensitiveAction.RunMacro(macro)
+            return
+        }
+        viewModelScope.launch {
+            val report = macroEngine.runMacro(macro, settings.value)
+            _lastMacroReport.value = report
+        }
+    }
+
+    fun stopMacro() = macroEngine.requestStop()
+
+    fun saveCustomMacro(name: String, description: String, stepType: String, stepArg: String, confirm: Boolean) {
+        viewModelScope.launch {
+            val steps = JSONArray().apply {
+                put(JSONObject().put("type", stepType).put("arg", stepArg))
+            }.toString()
+            val macro = MacroEntity(
+                name = name.trim(),
+                description = description.trim(),
+                category = "CUSTOM",
+                stepsJson = steps,
+                requiresConfirmation = confirm,
+                isBuiltIn = false
+            )
+            database.macroDao().upsert(macro)
+            if (settings.value.cloudSyncEnabled) {
+                cloudRepo.syncMacro(macro)
+            }
+        }
+    }
+
+    fun deleteMacro(id: String) {
+        viewModelScope.launch {
+            database.macroDao().deleteById(id)
+            if (settings.value.cloudSyncEnabled) {
+                cloudRepo.deleteDocument("macros", id)
+            }
+        }
+    }
+
+    // Live Screen Vision
+    fun requestScreenFrame() {
+        ScreenCaptureService.requestFrame(appContext)
+    }
+
+    fun analyzeCurrentScreen(prompt: String) {
+        val frame = latestScreenBitmap.value
+        val accessibilityText = GhostAccessibilityService.instance?.readAccessibleScreenText().orEmpty()
+        if (frame == null && accessibilityText.isBlank()) {
+            _visionOutput.value = "No captured screen frame or Accessibility text available. Start Live Vision (with consent) or enable Accessibility Service."
+            return
+        }
+        viewModelScope.launch {
+            _visionBusy.value = true
+            _visionOutput.value = ""
+            try {
+                val fullPrompt = buildString {
+                    append(prompt)
+                    if (accessibilityText.isNotBlank()) {
+                        append("\n\nAccessible UI Tree:\n")
+                        append(accessibilityText.take(3000))
+                    }
+                }
+                val flow = if (frame != null) {
+                    aiRepo.streamMultimodalBitmap(
+                        modelName = settings.value.aiModel,
+                        bitmap = frame,
+                        prompt = fullPrompt,
+                        systemPrompt = "You are GHOST Live Vision. Extract OCR text, identify buttons/labels, explain the screen, and suggest clear next actions."
+                    )
+                } else {
+                    aiRepo.streamTextPrompt(
+                        modelName = settings.value.aiModel,
+                        prompt = fullPrompt
+                    )
+                }
+                flow.collect { _visionOutput.value = it }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _visionOutput.value = "Live Vision error: ${GhostAiRepository.formatFriendlyError(e)}"
+            } finally {
+                _visionBusy.value = false
+            }
+        }
+    }
+
+    // Camera Intelligence
+    fun analyzeCameraBitmap(bitmap: Bitmap, modePrompt: String) {
+        _lastCapturedPhoto.value = bitmap
+        viewModelScope.launch {
+            _cameraBusy.value = true
+            _cameraOutput.value = ""
+            try {
+                aiRepo.streamMultimodalBitmap(
+                    modelName = settings.value.aiModel,
+                    bitmap = bitmap,
+                    prompt = modePrompt,
+                    systemPrompt = "You are GHOST Camera Intelligence. Perform accurate object understanding, OCR, QR/barcode decoding, document scanning, label reading, or visual Q&A."
+                ).collect { _cameraOutput.value = it }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _cameraOutput.value = "Camera AI error: ${GhostAiRepository.formatFriendlyError(e)}"
+            } finally {
+                _cameraBusy.value = false
+            }
+        }
+    }
+
+    // Workspace A: Coding Studio
+    fun runCodingStudioTask(taskType: String, language: String, code: String, prompt: String) {
+        viewModelScope.launch {
+            _codingBusy.value = true
+            _codingOutput.value = ""
+            try {
+                val fullPrompt = "Task: $taskType\nLanguage: $language\nInstruction: $prompt\n\nCode/Error:\n$code"
+                aiRepo.streamTextPrompt(
+                    modelName = settings.value.aiModel,
+                    systemPrompt = "You are GHOST Coding Studio, an elite senior systems and mobile architect. Generate clean, production-grade code and concise explanations.",
+                    prompt = fullPrompt
+                ).collect { _codingOutput.value = it }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _codingOutput.value = "Coding Studio error: ${GhostAiRepository.formatFriendlyError(e)}"
+            } finally {
+                _codingBusy.value = false
+            }
+        }
+    }
+
+    fun saveCodingSession(title: String, language: String, code: String, notes: String) {
+        viewModelScope.launch {
+            val session = CodingSessionEntity(
+                title = title.ifBlank { "$language Snippet" },
+                language = language,
+                code = code,
+                notes = notes
+            )
+            database.workspaceDao().upsertCodingSession(session)
+            if (settings.value.cloudSyncEnabled) {
+                cloudRepo.syncCodingSession(session)
+            }
+            _statusBanner.value = "Saved coding session \"${session.title}\"."
+        }
+    }
+
+    // Workspace B: Study Workspace
+    fun generateStudyPack(topic: String, difficulty: String) {
+        viewModelScope.launch {
+            _studyBusy.value = true
+            _studyError.value = null
+            try {
+                val jsonStr = aiRepo.generateStructuredJson(
+                    modelName = settings.value.aiModel,
+                    schema = GhostAiRepository.studyPackSchema,
+                    prompt = "Create a comprehensive $difficulty study pack for: $topic. Include 4 flashcards, 3 multiple-choice quiz questions, and 4 study plan steps.",
+                    maxTokens = 4096
+                )
+                val obj = JSONObject(jsonStr)
+                val cardsArr = obj.getJSONArray("flashcards")
+                val cards = (0 until cardsArr.length()).map { i ->
+                    val c = cardsArr.getJSONObject(i)
+                    StudyFlashcard(c.getString("front"), c.getString("back"))
+                }
+                val quizArr = obj.getJSONArray("quiz")
+                val quiz = (0 until quizArr.length()).map { i ->
+                    val q = quizArr.getJSONObject(i)
+                    val optsArr = q.getJSONArray("options")
+                    val opts = (0 until optsArr.length()).map { j -> optsArr.getString(j) }
+                    StudyQuizQuestion(
+                        question = q.getString("question"),
+                        options = opts,
+                        correctIndex = q.optInt("correctIndex", 0),
+                        explanation = q.optString("explanation", "")
+                    )
+                }
+                val planArr = obj.getJSONArray("studyPlanSteps")
+                val plan = (0 until planArr.length()).map { planArr.getString(it) }
+
+                _studyPack.value = StudyPackUi(
+                    topic = obj.getString("topic"),
+                    summary = obj.getString("summary"),
+                    flashcards = cards,
+                    quiz = quiz,
+                    studyPlanSteps = plan
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _studyError.value = GhostAiRepository.formatFriendlyError(e)
+            } finally {
+                _studyBusy.value = false
+            }
+        }
+    }
+
+    fun explainWhiteboardBitmap(bitmap: Bitmap) {
+        viewModelScope.launch {
+            _studyBusy.value = true
+            _studyError.value = null
+            try {
+                val buffer = StringBuilder()
+                aiRepo.streamMultimodalBitmap(
+                    modelName = settings.value.aiModel,
+                    bitmap = bitmap,
+                    prompt = "Read and explain the diagram, math, or notes drawn on this whiteboard.",
+                    systemPrompt = "You are GHOST Study Tutor."
+                ).collect { buffer.append(it) }
+                _studyPack.value = StudyPackUi(
+                    topic = "Whiteboard Analysis",
+                    summary = buffer.toString(),
+                    flashcards = emptyList(),
+                    quiz = emptyList(),
+                    studyPlanSteps = emptyList()
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _studyError.value = GhostAiRepository.formatFriendlyError(e)
+            } finally {
+                _studyBusy.value = false
+            }
+        }
+    }
+
+    // Workspace C: Documents Vault
+    fun inspectDocumentUri(uri: Uri) {
+        viewModelScope.launch {
+            _documentBusy.value = true
+            try {
+                val doc = withContext(Dispatchers.IO) {
+                    DocumentVaultEngine.inspectDocument(appContext, uri)
+                }
+                _importedDocument.value = doc
+                _documentSummary.value = ""
+            } catch (e: Exception) {
+                _statusBanner.value = "Document read error: ${e.localizedMessage}"
+            } finally {
+                _documentBusy.value = false
+            }
+        }
+    }
+
+    fun summarizeImportedDocument() {
+        val doc = _importedDocument.value ?: return
+        viewModelScope.launch {
+            _documentBusy.value = true
+            _documentSummary.value = ""
+            try {
+                val flow = if (doc.pdfPreviewBitmap != null) {
+                    aiRepo.streamMultimodalBitmap(
+                        modelName = settings.value.aiModel,
+                        bitmap = doc.pdfPreviewBitmap,
+                        prompt = "Summarize this PDF document (${doc.fileName}, ${doc.pageCount} pages) and extract key action items."
+                    )
+                } else {
+                    aiRepo.streamTextPrompt(
+                        modelName = settings.value.aiModel,
+                        prompt = "Summarize and organize key takeaways from ${doc.fileName}:\n\n${doc.extractedText.take(15000)}"
+                    )
+                }
+                flow.collect { _documentSummary.value = it }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _documentSummary.value = "Summary error: ${GhostAiRepository.formatFriendlyError(e)}"
+            } finally {
+                _documentBusy.value = false
+            }
+        }
+    }
+
+    fun exportTextAsPdf(uri: Uri, title: String, body: String) {
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                DocumentVaultEngine.writePdfToUri(appContext, uri, title, body)
+            }
+            _statusBanner.value = if (ok) "PDF created and saved successfully." else "Failed to write PDF file."
+        }
+    }
+
+    // Workspace D: Markets Workspace
+    fun refreshMarkets() {
+        viewModelScope.launch {
+            _marketBusy.value = true
+            _marketSnapshot.value = MarketDataService.fetchCryptoMarketSnapshot()
+            _marketBusy.value = false
+        }
+    }
+
+    fun researchMarketAsset(query: String) {
+        viewModelScope.launch {
+            _marketBusy.value = true
+            _marketResearch.value = ""
+            try {
+                aiRepo.streamTextPrompt(
+                    modelName = settings.value.aiModel,
+                    systemPrompt = "You are GHOST Financial Research Analyst. Provide educational stock/crypto thesis, risk factors, and volatility disclaimers. Never fabricate live prices.",
+                    prompt = "Provide structured market research, bull/bear thesis, and risk explanation for: $query"
+                ).collect { _marketResearch.value = it }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _marketResearch.value = "Market research error: ${GhostAiRepository.formatFriendlyError(e)}"
+            } finally {
+                _marketBusy.value = false
+            }
+        }
+    }
+
+    // Workspace E: Marketing Studio
+    fun generateMarketingCampaign(product: String, goal: String) {
+        viewModelScope.launch {
+            _marketingBusy.value = true
+            try {
+                val jsonStr = aiRepo.generateStructuredJson(
+                    modelName = settings.value.aiModel,
+                    schema = GhostAiRepository.marketingCampaignSchema,
+                    prompt = "Build a marketing campaign for \"$product\" with goal \"$goal\". Include 3 hooks, 3 captions, a 4-day content calendar, and a strategy report.",
+                    maxTokens = 4096
+                )
+                val obj = JSONObject(jsonStr)
+                val hooks = obj.getJSONArray("hooks").let { arr -> (0 until arr.length()).map { arr.getString(it) } }
+                val captions = obj.getJSONArray("captions").let { arr -> (0 until arr.length()).map { arr.getString(it) } }
+                val days = obj.getJSONArray("calendarDays").let { arr ->
+                    (0 until arr.length()).map {
+                        val d = arr.getJSONObject(it)
+                        MarketingCalendarDay(d.getString("day"), d.getString("channel"), d.getString("deliverable"))
+                    }
+                }
+                _marketingCampaign.value = MarketingCampaignUi(
+                    campaignName = obj.getString("campaignName"),
+                    targetAudience = obj.getString("targetAudience"),
+                    hooks = hooks,
+                    captions = captions,
+                    calendarDays = days,
+                    reportSummary = obj.getString("reportSummary")
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _statusBanner.value = "Marketing Studio error: ${GhostAiRepository.formatFriendlyError(e)}"
+            } finally {
+                _marketingBusy.value = false
+            }
+        }
+    }
+
+    // Workspace F: Visual Scan
+    fun analyzeVisualScanBitmap(bitmap: Bitmap, prompt: String) {
+        viewModelScope.launch {
+            _visualScanBusy.value = true
+            _visualScanOutput.value = ""
+            try {
+                aiRepo.streamMultimodalBitmap(
+                    modelName = settings.value.aiModel,
+                    bitmap = bitmap,
+                    prompt = prompt
+                ).collect { _visualScanOutput.value = it }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _visualScanOutput.value = "Visual Scan error: ${GhostAiRepository.formatFriendlyError(e)}"
+            } finally {
+                _visualScanBusy.value = false
+            }
+        }
+    }
+
+    // Workspace G: Living Wiki
+    fun saveWikiEntry(title: String, topic: String, summary: String, body: String) {
+        viewModelScope.launch {
+            val entry = WikiEntryEntity(
+                title = title.trim(),
+                topic = topic.ifBlank { "General" }.trim(),
+                summary = summary.trim(),
+                body = body.trim()
+            )
+            database.workspaceDao().upsertWikiEntry(entry)
+            if (settings.value.cloudSyncEnabled) {
+                cloudRepo.syncWikiEntry(entry)
+            }
+        }
+    }
+
+    fun deleteWikiEntry(id: String) {
+        viewModelScope.launch {
+            database.workspaceDao().deleteWikiEntry(id)
+            if (settings.value.cloudSyncEnabled) {
+                cloudRepo.deleteDocument("wikiEntries", id)
+            }
+        }
+    }
+
+    // Encrypted Backup & Restore
+    fun exportEncryptedBackup(uri: Uri, passphrase: String) {
+        viewModelScope.launch {
+            try {
+                val payload = GhostBackupPayload(
+                    exportedAt = System.currentTimeMillis(),
+                    memories = database.memoryDao().getAllOnce(),
+                    notes = database.noteDao().getAllOnce(),
+                    tasks = database.taskDao().getAllOnce(),
+                    reminders = database.reminderDao().getAllOnce(),
+                    settings = settings.value
+                )
+                val encryptedJson = withContext(Dispatchers.Default) {
+                    EncryptedBackupManager.encryptBackup(payload, passphrase)
+                }
+                withContext(Dispatchers.IO) {
+                    appContext.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(encryptedJson.toByteArray(Charsets.UTF_8))
+                    }
+                }
+                _backupVerification.value = BackupVerificationResult(
+                    valid = true,
+                    exportedAt = payload.exportedAt,
+                    countsSummary = "Exported ${payload.memories.size} facts, ${payload.notes.size} notes, ${payload.tasks.size} tasks, ${payload.reminders.size} reminders (AES-256-GCM)."
+                )
+                _statusBanner.value = "Encrypted AES-256-GCM backup exported."
+            } catch (e: Exception) {
+                _statusBanner.value = "Backup export failed: ${e.localizedMessage}"
+            }
+        }
+    }
+
+    fun restoreEncryptedBackup(uri: Uri, passphrase: String) {
+        viewModelScope.launch {
+            try {
+                val json = withContext(Dispatchers.IO) {
+                    appContext.contentResolver.openInputStream(uri)?.bufferedReader()?.readText().orEmpty()
+                }
+                val (payload, verification) = withContext(Dispatchers.Default) {
+                    EncryptedBackupManager.decryptAndVerifyBackup(json, passphrase)
+                }
+                payload.memories.forEach { database.memoryDao().upsert(it) }
+                payload.notes.forEach { database.noteDao().upsert(it) }
+                payload.tasks.forEach { database.taskDao().upsert(it) }
+                payload.reminders.forEach {
+                    database.reminderDao().upsert(it)
+                    ReminderScheduler.scheduleReminder(appContext, it)
+                }
+                prefsRepo.updateSettings { payload.settings }
+                _backupVerification.value = verification
+                _statusBanner.value = "Backup verified & restored: ${verification.countsSummary}"
+            } catch (e: Exception) {
+                _backupVerification.value = BackupVerificationResult(
+                    valid = false,
+                    exportedAt = 0L,
+                    countsSummary = "",
+                    error = e.localizedMessage ?: "Decryption or SHA-256 verification failed."
+                )
+                _statusBanner.value = "Backup restore failed: ${e.localizedMessage}"
+            }
+        }
+    }
+
+    fun clearAllLocalData() {
+        viewModelScope.launch {
+            database.chatDao().clearAllMessages()
+            database.chatDao().clearAllSessions()
+            database.memoryDao().clearAll()
+            database.noteDao().clearAll()
+            database.taskDao().clearAll()
+            database.reminderDao().clearAll()
+            database.macroDao().clearLogs()
+            database.workspaceDao().clearDiagnostics()
+            prefsRepo.resetDefaults()
+            ensureDefaultSession()
+            _statusBanner.value = "All local assistant data and preferences cleared."
+        }
+    }
+
+    fun updateSettings(transform: (GhostSettings) -> GhostSettings) {
+        viewModelScope.launch {
+            prefsRepo.updateSettings(transform)
+        }
+    }
+
+    fun refreshPermissions() {
+        _permissions.value = GhostPermissionCatalog.evaluateAll(appContext)
+        refreshBackgroundStatus()
+    }
+
+    fun refreshBackgroundStatus() {
+        _backgroundStatus.value = GhostPermissionCatalog.evaluateBackgroundOperation(appContext)
+    }
+
+    fun logDiagnostic(level: String, component: String, message: String) {
+        viewModelScope.launch {
+            database.workspaceDao().insertDiagnostic(
+                DiagnosticLogEntity(level = level, component = component, message = message)
+            )
+        }
+    }
+
+    fun clearStatusBanner() {
+        _statusBanner.value = null
+    }
+
+    fun applyGlobalIdentity(
+        config: com.example.admin.GlobalAppConfig,
+        userCustomName: String,
+        userNickname: String = ""
+    ) {
+        val resolvedName = if (config.allowUserAssistantRename && userCustomName.isNotBlank()) {
+            userCustomName
+        } else {
+            config.assistantName.ifBlank { "GHOST AI" }
+        }
+        aiRepo.updateAssistantIdentity(resolvedName, config.personalityPrompt, userNickname)
+    }
+
+    fun clearMacroReport() {
+        _lastMacroReport.value = null
+    }
+
+    override fun onCleared() {
+        GhostCompanionBus.registerHandler(null)
+        voiceEngine.release()
+        super.onCleared()
+    }
+}

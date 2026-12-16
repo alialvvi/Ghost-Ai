@@ -1,0 +1,638 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isPrimarySuperAdmin() {
+      return isSignedIn() &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email == 'alialvvi28@gmail.com';
+    }
+
+    function isSuperAdmin() {
+      return isSignedIn() &&
+        request.auth.token.email_verified == true &&
+        (
+          request.auth.token.email == 'alialvvi28@gmail.com' ||
+          (
+            exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true
+          )
+        );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    // --- EXISTING USER SUBCOLLECTION VALIDATORS ---
+
+    function isValidMemoryFact(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.category in ['PERSONAL', 'PREFERENCES', 'FAMILY', 'WORK', 'VEHICLE'] &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.content is string && data.content.size() >= 1 && data.content.size() <= 4000 &&
+        data.tags is list && data.tags.size() <= 10 &&
+        (data.tags.size() == 0 || data.tags[0] is string) &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidNoteItem(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+        data.content is string && data.content.size() <= 20000 &&
+        data.pinned is bool &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidTaskItem(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 180 &&
+        data.notes is string && data.notes.size() <= 4000 &&
+        data.completed is bool &&
+        data.priority in ['LOW', 'MEDIUM', 'HIGH'] &&
+        (!('dueAtMillis' in data) || data.dueAtMillis == null || (data.dueAtMillis is int && data.dueAtMillis >= 0)) &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidReminderItem(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 180 &&
+        data.triggerAtMillis is int && data.triggerAtMillis > 0 &&
+        data.repeatRule in ['ONCE', 'DAILY', 'WEEKLY'] &&
+        data.enabled is bool &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidMacroRoutine(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.description is string && data.description.size() <= 1000 &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 60 &&
+        data.stepsJson is string && data.stepsJson.size() >= 2 && data.stepsJson.size() <= 16000 &&
+        data.requiresConfirmation is bool &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidChatSession(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+        data.modelName is string && data.modelName.size() >= 1 && data.modelName.size() <= 80 &&
+        data.lastMessagePreview is string && data.lastMessagePreview.size() <= 500 &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidCodingSession(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+        data.language is string && data.language.size() >= 1 && data.language.size() <= 50 &&
+        data.code is string && data.code.size() <= 100000 &&
+        data.notes is string && data.notes.size() <= 20000 &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidWikiEntry(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+        data.topic is string && data.topic.size() >= 1 && data.topic.size() <= 80 &&
+        data.summary is string && data.summary.size() <= 1000 &&
+        data.body is string && data.body.size() >= 1 && data.body.size() <= 50000 &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    // --- NEW SUPER ADMIN, LICENSE, TRIAL & RELEASE VALIDATORS ---
+
+    function isValidAdminMember(data, adminUid) {
+      return data.uid is string && data.uid == adminUid &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 180 &&
+        data.role == 'SUPER_ADMIN' &&
+        data.active is bool &&
+        data.addedBy is string && data.addedBy.size() >= 1 && data.addedBy.size() <= 180 &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidAdminSecurityVault(data) {
+      return data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 180 &&
+        data.saltBase64 is string && data.saltBase64.size() >= 16 && data.saltBase64.size() <= 128 &&
+        data.verifierHashBase64 is string && data.verifierHashBase64.size() >= 32 && data.verifierHashBase64.size() <= 128 &&
+        data.algorithm == 'PBKDF2WithHmacSHA256' &&
+        data.iterations is int && data.iterations >= 100000 && data.iterations <= 500000 &&
+        data.failedAttempts is int && data.failedAttempts >= 0 && data.failedAttempts <= 100 &&
+        data.lockoutUntilMillis is int && data.lockoutUntilMillis >= 0 &&
+        data.passwordVersion is int && data.passwordVersion >= 1 &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidRegisteredUser(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.email is string && data.email.size() <= 180 &&
+        data.displayName is string && data.displayName.size() <= 120 &&
+        data.accountStatus in ['ACTIVE', 'SUSPENDED'] &&
+        data.entitlementType in ['NONE', 'TRIAL', 'LICENSED'] &&
+        (!('activeLicenseKey' in data) || data.activeLicenseKey == null || (data.activeLicenseKey is string && data.activeLicenseKey.size() <= 48)) &&
+        data.licenseStatus in ['NONE', 'TRIAL_ACTIVE', 'TRIAL_EXPIRED', 'ACTIVE', 'EXPIRED', 'SUSPENDED', 'REVOKED'] &&
+        data.trialStartedAtMillis is int && data.trialStartedAtMillis >= 0 &&
+        data.trialExpiresAtMillis is int && data.trialExpiresAtMillis >= 0 &&
+        data.trialUsed is bool &&
+        data.entitlementExpiresAtMillis is int && data.entitlementExpiresAtMillis >= 0 &&
+        data.lifetimeLicensed is bool &&
+        data.primaryDeviceId is string && data.primaryDeviceId.size() <= 128 &&
+        data.lastSeenAtMillis is int && data.lastSeenAtMillis >= 0 &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidRegisteredDevice(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.userEmail is string && data.userEmail.size() <= 180 &&
+        data.deviceId is string && data.deviceId.size() >= 6 && data.deviceId.size() <= 128 &&
+        data.deviceModel is string && data.deviceModel.size() >= 1 && data.deviceModel.size() <= 120 &&
+        data.androidVersion is string && data.androidVersion.size() >= 1 && data.androidVersion.size() <= 40 &&
+        data.sdkInt is int && data.sdkInt >= 24 && data.sdkInt <= 99 &&
+        data.appVersion is string && data.appVersion.size() >= 1 && data.appVersion.size() <= 40 &&
+        data.status in ['ACTIVE', 'REVOKED'] &&
+        data.boundLicenseKey is string && data.boundLicenseKey.size() <= 48 &&
+        data.lastActiveAtMillis is int && data.lastActiveAtMillis >= 0 &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidLicenseRecord(data, licenseId) {
+      return data.licenseKey is string && data.licenseKey == licenseId &&
+        data.licenseKey.size() >= 10 && data.licenseKey.size() <= 48 &&
+        data.planType in ['7_DAYS', '15_DAYS', '30_DAYS', '90_DAYS', '180_DAYS', '365_DAYS', 'LIFETIME', 'CUSTOM'] &&
+        data.durationDays is int && data.durationDays >= 0 && data.durationDays <= 36500 &&
+        data.lifetime is bool &&
+        data.status in ['ACTIVE', 'EXPIRED', 'SUSPENDED', 'REVOKED', 'DEACTIVATED'] &&
+        data.assignedUserId is string && data.assignedUserId.size() <= 128 &&
+        data.assignedEmail is string && data.assignedEmail.size() <= 180 &&
+        data.boundDeviceId is string && data.boundDeviceId.size() <= 128 &&
+        data.expiresAtMillis is int && data.expiresAtMillis >= 0 &&
+        data.activatedAtMillis is int && data.activatedAtMillis >= 0 &&
+        data.lastVerifiedAtMillis is int && data.lastVerifiedAtMillis >= 0 &&
+        data.activationCount is int && data.activationCount >= 0 && data.activationCount <= 100000 &&
+        data.notes is string && data.notes.size() <= 500 &&
+        data.signature is string && data.signature.size() >= 16 && data.signature.size() <= 128 &&
+        data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 180 &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidLicenseHistoryEvent(data) {
+      return data.action is string && data.action.size() >= 1 && data.action.size() <= 60 &&
+        data.actorUid is string && data.actorUid.size() >= 1 && data.actorUid.size() <= 128 &&
+        data.actorEmail is string && data.actorEmail.size() <= 180 &&
+        data.deviceId is string && data.deviceId.size() <= 128 &&
+        data.details is string && data.details.size() <= 500 &&
+        data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidTrialAbuseLock(data, deviceHash) {
+      return data.deviceId is string && data.deviceId == deviceHash &&
+        data.deviceId.size() >= 6 && data.deviceId.size() <= 128 &&
+        data.firstUserId is string && data.firstUserId.size() >= 1 && data.firstUserId.size() <= 128 &&
+        data.lockedAtMillis is int && data.lockedAtMillis >= 0 &&
+        data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidGlobalAppConfig(data) {
+      return data.assistantName is string && data.assistantName.size() >= 1 && data.assistantName.size() <= 40 &&
+        data.greetingBanner is string && data.greetingBanner.size() >= 1 && data.greetingBanner.size() <= 160 &&
+        data.defaultWakeWord is string && data.defaultWakeWord.size() >= 2 && data.defaultWakeWord.size() <= 40 &&
+        data.personalityPrompt is string && data.personalityPrompt.size() >= 1 && data.personalityPrompt.size() <= 600 &&
+        data.maleVoicePitch is number && data.maleVoicePitch >= 0.55 && data.maleVoicePitch <= 0.90 &&
+        data.maleVoiceRate is number && data.maleVoiceRate >= 0.70 && data.maleVoiceRate <= 1.30 &&
+        data.appTagline is string && data.appTagline.size() >= 1 && data.appTagline.size() <= 100 &&
+        data.splashHeadline is string && data.splashHeadline.size() >= 1 && data.splashHeadline.size() <= 80 &&
+        data.splashSubtitle is string && data.splashSubtitle.size() >= 1 && data.splashSubtitle.size() <= 100 &&
+        data.allowUserAssistantRename is bool &&
+        data.trialEnabled is bool &&
+        data.trialDurationDays is int && data.trialDurationDays >= 1 && data.trialDurationDays <= 90 &&
+        data.trialEligibilityMode in ['ALL_NEW_USERS', 'VERIFIED_ONLY', 'ADMIN_INVITE_ONLY'] &&
+        data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 180 &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidApkRelease(data) {
+      return data.versionName is string && data.versionName.size() >= 1 && data.versionName.size() <= 32 &&
+        data.versionCode is int && data.versionCode >= 1 && data.versionCode <= 1000000 &&
+        data.releaseNotes is string && data.releaseNotes.size() >= 1 && data.releaseNotes.size() <= 4000 &&
+        data.buildStatus in ['PUBLISHED', 'STAGED', 'ARCHIVED', 'BUILDING'] &&
+        data.downloadUrl is string && data.downloadUrl.size() <= 500 &&
+        data.signingStatus is string && data.signingStatus.size() >= 1 && data.signingStatus.size() <= 120 &&
+        data.minAndroidSdk is int && data.minAndroidSdk >= 24 && data.minAndroidSdk <= 99 &&
+        data.releasedAtMillis is int && data.releasedAtMillis >= 0 &&
+        data.publishedBy is string && data.publishedBy.size() >= 1 && data.publishedBy.size() <= 180 &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidAdminAuditLog(data) {
+      return data.actorUid is string && data.actorUid.size() >= 1 && data.actorUid.size() <= 128 &&
+        data.actorEmail is string && data.actorEmail.size() <= 180 &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 80 &&
+        data.targetType is string && data.targetType.size() >= 1 && data.targetType.size() <= 60 &&
+        data.targetId is string && data.targetId.size() <= 128 &&
+        data.details is string && data.details.size() <= 1000 &&
+        data.severity in ['INFO', 'WARN', 'CRITICAL'] &&
+        data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    // --- USER SUBCOLLECTIONS ---
+
+    match /users/{userId}/memories/{memoryId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(memoryId);
+      allow create: if isOwner(userId) && isValidId(memoryId) &&
+        incoming().keys().hasAll(['userId', 'category', 'title', 'content', 'tags', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'category', 'title', 'content', 'tags', 'createdAt', 'updatedAt']) &&
+        isValidMemoryFact(incoming(), userId);
+      allow update: if isOwner(userId) && isValidId(memoryId) &&
+        isValidMemoryFact(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['category', 'title', 'content', 'tags', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(memoryId);
+    }
+
+    match /users/{userId}/notes/{noteId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(noteId);
+      allow create: if isOwner(userId) && isValidId(noteId) &&
+        incoming().keys().hasAll(['userId', 'title', 'content', 'pinned', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'title', 'content', 'pinned', 'createdAt', 'updatedAt']) &&
+        isValidNoteItem(incoming(), userId);
+      allow update: if isOwner(userId) && isValidId(noteId) &&
+        isValidNoteItem(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'pinned', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(noteId);
+    }
+
+    match /users/{userId}/tasks/{taskId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(taskId);
+      allow create: if isOwner(userId) && isValidId(taskId) &&
+        incoming().keys().hasAll(['userId', 'title', 'notes', 'completed', 'priority', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'title', 'notes', 'completed', 'priority', 'dueAtMillis', 'createdAt', 'updatedAt']) &&
+        isValidTaskItem(incoming(), userId);
+      allow update: if isOwner(userId) && isValidId(taskId) &&
+        isValidTaskItem(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'notes', 'completed', 'priority', 'dueAtMillis', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(taskId);
+    }
+
+    match /users/{userId}/reminders/{reminderId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(reminderId);
+      allow create: if isOwner(userId) && isValidId(reminderId) &&
+        incoming().keys().hasAll(['userId', 'title', 'triggerAtMillis', 'repeatRule', 'enabled', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'title', 'triggerAtMillis', 'repeatRule', 'enabled', 'createdAt', 'updatedAt']) &&
+        isValidReminderItem(incoming(), userId);
+      allow update: if isOwner(userId) && isValidId(reminderId) &&
+        isValidReminderItem(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'triggerAtMillis', 'repeatRule', 'enabled', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(reminderId);
+    }
+
+    match /users/{userId}/macros/{macroId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(macroId);
+      allow create: if isOwner(userId) && isValidId(macroId) &&
+        incoming().keys().hasAll(['userId', 'name', 'description', 'category', 'stepsJson', 'requiresConfirmation', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'name', 'description', 'category', 'stepsJson', 'requiresConfirmation', 'createdAt', 'updatedAt']) &&
+        isValidMacroRoutine(incoming(), userId);
+      allow update: if isOwner(userId) && isValidId(macroId) &&
+        isValidMacroRoutine(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'category', 'stepsJson', 'requiresConfirmation', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(macroId);
+    }
+
+    match /users/{userId}/chatSessions/{sessionId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(sessionId);
+      allow create: if isOwner(userId) && isValidId(sessionId) &&
+        incoming().keys().hasAll(['userId', 'title', 'modelName', 'lastMessagePreview', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'title', 'modelName', 'lastMessagePreview', 'createdAt', 'updatedAt']) &&
+        isValidChatSession(incoming(), userId);
+      allow update: if isOwner(userId) && isValidId(sessionId) &&
+        isValidChatSession(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'modelName', 'lastMessagePreview', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(sessionId);
+    }
+
+    match /users/{userId}/codingSessions/{sessionId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(sessionId);
+      allow create: if isOwner(userId) && isValidId(sessionId) &&
+        incoming().keys().hasAll(['userId', 'title', 'language', 'code', 'notes', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'title', 'language', 'code', 'notes', 'createdAt', 'updatedAt']) &&
+        isValidCodingSession(incoming(), userId);
+      allow update: if isOwner(userId) && isValidId(sessionId) &&
+        isValidCodingSession(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'language', 'code', 'notes', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(sessionId);
+    }
+
+    match /users/{userId}/wikiEntries/{entryId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(entryId);
+      allow create: if isOwner(userId) && isValidId(entryId) &&
+        incoming().keys().hasAll(['userId', 'title', 'topic', 'summary', 'body', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'title', 'topic', 'summary', 'body', 'createdAt', 'updatedAt']) &&
+        isValidWikiEntry(incoming(), userId);
+      allow update: if isOwner(userId) && isValidId(entryId) &&
+        isValidWikiEntry(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'topic', 'summary', 'body', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(entryId);
+    }
+
+    // --- SUPER ADMIN & LICENSING SYSTEM ---
+
+    match /admins/{adminUid} {
+      allow get, list: if isSuperAdmin();
+      allow create: if isPrimarySuperAdmin() && isValidId(adminUid) &&
+        incoming().keys().hasAll(['uid', 'email', 'role', 'active', 'addedBy', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['uid', 'email', 'role', 'active', 'addedBy', 'createdAt', 'updatedAt']) &&
+        isValidAdminMember(incoming(), adminUid);
+      allow update: if isPrimarySuperAdmin() && isValidId(adminUid) &&
+        isValidAdminMember(incoming(), adminUid) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['email', 'role', 'active', 'addedBy', 'updatedAt']);
+      allow delete: if isPrimarySuperAdmin() && isValidId(adminUid);
+    }
+
+    match /adminSecurity/{vaultId} {
+      allow get: if isSuperAdmin() && isValidId(vaultId);
+      allow list: if isSuperAdmin();
+      allow create: if isSuperAdmin() && vaultId == 'superAdminVault' &&
+        incoming().keys().hasAll(['ownerUid', 'ownerEmail', 'saltBase64', 'verifierHashBase64', 'algorithm', 'iterations', 'failedAttempts', 'lockoutUntilMillis', 'passwordVersion', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['ownerUid', 'ownerEmail', 'saltBase64', 'verifierHashBase64', 'algorithm', 'iterations', 'failedAttempts', 'lockoutUntilMillis', 'passwordVersion', 'createdAt', 'updatedAt']) &&
+        isValidAdminSecurityVault(incoming());
+      allow update: if isSuperAdmin() && vaultId == 'superAdminVault' &&
+        isValidAdminSecurityVault(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['ownerEmail', 'saltBase64', 'verifierHashBase64', 'algorithm', 'iterations', 'failedAttempts', 'lockoutUntilMillis', 'passwordVersion', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /registeredUsers/{userId} {
+      allow get: if isOwner(userId) || isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(userId) &&
+        incoming().keys().hasAll(['userId', 'email', 'displayName', 'accountStatus', 'entitlementType', 'licenseStatus', 'trialStartedAtMillis', 'trialExpiresAtMillis', 'trialUsed', 'entitlementExpiresAtMillis', 'lifetimeLicensed', 'primaryDeviceId', 'lastSeenAtMillis', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'email', 'displayName', 'accountStatus', 'entitlementType', 'activeLicenseKey', 'licenseStatus', 'trialStartedAtMillis', 'trialExpiresAtMillis', 'trialUsed', 'entitlementExpiresAtMillis', 'lifetimeLicensed', 'primaryDeviceId', 'lastSeenAtMillis', 'createdAt', 'updatedAt']) &&
+        isValidRegisteredUser(incoming(), userId) && (
+          isSuperAdmin() || (
+            isOwner(userId) &&
+            incoming().accountStatus == 'ACTIVE' &&
+            incoming().entitlementType == 'NONE' &&
+            incoming().licenseStatus == 'NONE' &&
+            incoming().trialUsed == false &&
+            incoming().trialStartedAtMillis == 0 &&
+            incoming().trialExpiresAtMillis == 0 &&
+            incoming().entitlementExpiresAtMillis == 0 &&
+            incoming().lifetimeLicensed == false &&
+            (!('activeLicenseKey' in incoming()) || incoming().activeLicenseKey == null || incoming().activeLicenseKey == '')
+          )
+        );
+      allow update: if isValidId(userId) &&
+        isValidRegisteredUser(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt && (
+          isSuperAdmin() || (
+            isOwner(userId) && (
+              // Branch 1: Heartbeat / primary device update only (cannot escalate entitlement)
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'primaryDeviceId', 'lastSeenAtMillis', 'updatedAt']) &&
+                incoming().accountStatus == existing().accountStatus &&
+                incoming().entitlementType == existing().entitlementType &&
+                incoming().licenseStatus == existing().licenseStatus &&
+                incoming().trialUsed == existing().trialUsed &&
+                incoming().lifetimeLicensed == existing().lifetimeLicensed
+              ) ||
+              // Branch 2: Server-enforced Trial Start (requires global trialEnabled, unused account, unlocked hardware device)
+              (
+                existing().accountStatus == 'ACTIVE' &&
+                existing().trialUsed == false &&
+                existing().entitlementType == 'NONE' &&
+                exists(/databases/$(database)/documents/appConfig/global) &&
+                get(/databases/$(database)/documents/appConfig/global).data.trialEnabled == true &&
+                (
+                  get(/databases/$(database)/documents/appConfig/global).data.trialEligibilityMode == 'ALL_NEW_USERS' ||
+                  (get(/databases/$(database)/documents/appConfig/global).data.trialEligibilityMode == 'VERIFIED_ONLY' && request.auth.token.email_verified == true)
+                ) &&
+                incoming().primaryDeviceId.size() >= 6 &&
+                !exists(/databases/$(database)/documents/trialAbuseLocks/$(incoming().primaryDeviceId)) &&
+                existsAfter(/databases/$(database)/documents/trialAbuseLocks/$(incoming().primaryDeviceId)) &&
+                incoming().entitlementType == 'TRIAL' &&
+                incoming().licenseStatus == 'TRIAL_ACTIVE' &&
+                incoming().trialUsed == true &&
+                incoming().lifetimeLicensed == false &&
+                incoming().trialStartedAtMillis > 0 &&
+                incoming().trialExpiresAtMillis > incoming().trialStartedAtMillis &&
+                incoming().trialExpiresAtMillis <= incoming().trialStartedAtMillis + (get(/databases/$(database)/documents/appConfig/global).data.trialDurationDays * 86400000) + 120000 &&
+                incoming().entitlementExpiresAtMillis == incoming().trialExpiresAtMillis &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['entitlementType', 'licenseStatus', 'trialStartedAtMillis', 'trialExpiresAtMillis', 'trialUsed', 'entitlementExpiresAtMillis', 'primaryDeviceId', 'lastSeenAtMillis', 'updatedAt'])
+              ) ||
+              // Branch 3: Atomic License Activation verified against post-batch License document
+              (
+                existing().accountStatus == 'ACTIVE' &&
+                ('activeLicenseKey' in incoming()) &&
+                incoming().activeLicenseKey is string &&
+                incoming().activeLicenseKey.size() >= 10 &&
+                existsAfter(/databases/$(database)/documents/licenses/$(incoming().activeLicenseKey)) &&
+                getAfter(/databases/$(database)/documents/licenses/$(incoming().activeLicenseKey)).data.status == 'ACTIVE' &&
+                getAfter(/databases/$(database)/documents/licenses/$(incoming().activeLicenseKey)).data.assignedUserId == userId &&
+                getAfter(/databases/$(database)/documents/licenses/$(incoming().activeLicenseKey)).data.boundDeviceId == incoming().primaryDeviceId &&
+                incoming().entitlementType == 'LICENSED' &&
+                incoming().licenseStatus == 'ACTIVE' &&
+                incoming().lifetimeLicensed == getAfter(/databases/$(database)/documents/licenses/$(incoming().activeLicenseKey)).data.lifetime &&
+                incoming().entitlementExpiresAtMillis == getAfter(/databases/$(database)/documents/licenses/$(incoming().activeLicenseKey)).data.expiresAtMillis &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['activeLicenseKey', 'entitlementType', 'licenseStatus', 'entitlementExpiresAtMillis', 'lifetimeLicensed', 'primaryDeviceId', 'lastSeenAtMillis', 'updatedAt'])
+              )
+            )
+          )
+        );
+      allow delete: if isSuperAdmin() && isValidId(userId);
+    }
+
+    match /registeredDevices/{deviceDocId} {
+      allow get: if isValidId(deviceDocId) && (isSuperAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
+      allow list: if isSuperAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
+      allow create: if isValidId(deviceDocId) &&
+        incoming().keys().hasAll(['userId', 'userEmail', 'deviceId', 'deviceModel', 'androidVersion', 'sdkInt', 'appVersion', 'status', 'boundLicenseKey', 'lastActiveAtMillis', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'userEmail', 'deviceId', 'deviceModel', 'androidVersion', 'sdkInt', 'appVersion', 'status', 'boundLicenseKey', 'lastActiveAtMillis', 'createdAt', 'updatedAt']) &&
+        isValidRegisteredDevice(incoming()) && (
+          isSuperAdmin() || (
+            isSignedIn() && incoming().userId == request.auth.uid && incoming().status == 'ACTIVE'
+          )
+        );
+      allow update: if isValidId(deviceDocId) &&
+        isValidRegisteredDevice(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().deviceId == existing().deviceId &&
+        incoming().createdAt == existing().createdAt && (
+          isSuperAdmin() || (
+            isSignedIn() &&
+            existing().userId == request.auth.uid &&
+            existing().status == 'ACTIVE' &&
+            incoming().status == 'ACTIVE' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['userEmail', 'deviceModel', 'androidVersion', 'sdkInt', 'appVersion', 'boundLicenseKey', 'lastActiveAtMillis', 'updatedAt'])
+          )
+        );
+      allow delete: if isSuperAdmin() && isValidId(deviceDocId);
+    }
+
+    match /licenses/{licenseId} {
+      allow get: if isValidId(licenseId) && (
+        isSuperAdmin() || isSignedIn()
+      );
+      allow list: if isSuperAdmin();
+      allow create: if isSuperAdmin() && isValidId(licenseId) &&
+        incoming().keys().hasAll(['licenseKey', 'planType', 'durationDays', 'lifetime', 'status', 'assignedUserId', 'assignedEmail', 'boundDeviceId', 'expiresAtMillis', 'activatedAtMillis', 'lastVerifiedAtMillis', 'activationCount', 'notes', 'signature', 'createdBy', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['licenseKey', 'planType', 'durationDays', 'lifetime', 'status', 'assignedUserId', 'assignedEmail', 'boundDeviceId', 'expiresAtMillis', 'activatedAtMillis', 'lastVerifiedAtMillis', 'activationCount', 'notes', 'signature', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isValidLicenseRecord(incoming(), licenseId);
+      allow update: if isValidId(licenseId) &&
+        isValidLicenseRecord(incoming(), licenseId) &&
+        incoming().licenseKey == existing().licenseKey &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt && (
+          isSuperAdmin() || (
+            isSignedIn() &&
+            existing().status == 'ACTIVE' &&
+            (existing().assignedUserId == '' || existing().assignedUserId == request.auth.uid) &&
+            (existing().boundDeviceId == '' || existing().boundDeviceId == incoming().boundDeviceId) &&
+            (existing().lifetime == true || existing().expiresAtMillis > 0) &&
+            incoming().assignedUserId == request.auth.uid &&
+            incoming().boundDeviceId.size() >= 6 &&
+            incoming().status == 'ACTIVE' &&
+            incoming().planType == existing().planType &&
+            incoming().durationDays == existing().durationDays &&
+            incoming().lifetime == existing().lifetime &&
+            incoming().expiresAtMillis == existing().expiresAtMillis &&
+            incoming().signature == existing().signature &&
+            incoming().notes == existing().notes &&
+            incoming().activationCount >= existing().activationCount &&
+            incoming().activationCount <= existing().activationCount + 1 &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['assignedUserId', 'assignedEmail', 'boundDeviceId', 'activatedAtMillis', 'lastVerifiedAtMillis', 'activationCount', 'updatedAt'])
+          )
+        );
+      allow delete: if isSuperAdmin() && isValidId(licenseId);
+
+      match /history/{eventId} {
+        allow get, list: if isSuperAdmin();
+        allow create: if isValidId(licenseId) && isValidId(eventId) &&
+          incoming().keys().hasAll(['action', 'actorUid', 'actorEmail', 'deviceId', 'details', 'createdAt']) &&
+          incoming().keys().hasOnly(['action', 'actorUid', 'actorEmail', 'deviceId', 'details', 'createdAt']) &&
+          isValidLicenseHistoryEvent(incoming()) && (
+            isSuperAdmin() || (
+              isSignedIn() && incoming().actorUid == request.auth.uid && incoming().action in ['ACTIVATED', 'VERIFIED']
+            )
+          );
+        allow update, delete: if false;
+      }
+    }
+
+    match /trialAbuseLocks/{deviceHash} {
+      allow get: if isValidId(deviceHash) && (isSuperAdmin() || isSignedIn());
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(deviceHash) && isSignedIn() &&
+        incoming().keys().hasAll(['deviceId', 'firstUserId', 'lockedAtMillis', 'createdAt']) &&
+        incoming().keys().hasOnly(['deviceId', 'firstUserId', 'lockedAtMillis', 'createdAt']) &&
+        isValidTrialAbuseLock(incoming(), deviceHash) && (
+          isSuperAdmin() || (
+            incoming().firstUserId == request.auth.uid &&
+            !exists(/databases/$(database)/documents/trialAbuseLocks/$(deviceHash))
+          )
+        );
+      allow update, delete: if isSuperAdmin() && isValidId(deviceHash);
+    }
+
+    match /appConfig/{configId} {
+      allow get: if isValidId(configId) && isSignedIn();
+      allow list: if isSuperAdmin();
+      allow create: if isSuperAdmin() && configId == 'global' &&
+        incoming().keys().hasAll(['assistantName', 'greetingBanner', 'defaultWakeWord', 'personalityPrompt', 'maleVoicePitch', 'maleVoiceRate', 'appTagline', 'splashHeadline', 'splashSubtitle', 'allowUserAssistantRename', 'trialEnabled', 'trialDurationDays', 'trialEligibilityMode', 'updatedBy', 'updatedAt']) &&
+        incoming().keys().hasOnly(['assistantName', 'greetingBanner', 'defaultWakeWord', 'personalityPrompt', 'maleVoicePitch', 'maleVoiceRate', 'appTagline', 'splashHeadline', 'splashSubtitle', 'allowUserAssistantRename', 'trialEnabled', 'trialDurationDays', 'trialEligibilityMode', 'updatedBy', 'updatedAt']) &&
+        isValidGlobalAppConfig(incoming());
+      allow update: if isSuperAdmin() && configId == 'global' &&
+        isValidGlobalAppConfig(incoming());
+      allow delete: if isSuperAdmin() && isValidId(configId);
+    }
+
+    match /apkReleases/{releaseId} {
+      allow get, list: if isSignedIn();
+      allow create: if isSuperAdmin() && isValidId(releaseId) &&
+        incoming().keys().hasAll(['versionName', 'versionCode', 'releaseNotes', 'buildStatus', 'downloadUrl', 'signingStatus', 'minAndroidSdk', 'releasedAtMillis', 'publishedBy', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['versionName', 'versionCode', 'releaseNotes', 'buildStatus', 'downloadUrl', 'signingStatus', 'minAndroidSdk', 'releasedAtMillis', 'publishedBy', 'createdAt', 'updatedAt']) &&
+        isValidApkRelease(incoming());
+      allow update: if isSuperAdmin() && isValidId(releaseId) &&
+        isValidApkRelease(incoming()) &&
+        incoming().createdAt == existing().createdAt;
+      allow delete: if isSuperAdmin() && isValidId(releaseId);
+    }
+
+    match /adminAuditLogs/{logId} {
+      allow get, list: if isSuperAdmin();
+      allow create: if isValidId(logId) &&
+        incoming().keys().hasAll(['actorUid', 'actorEmail', 'action', 'targetType', 'targetId', 'details', 'severity', 'createdAt']) &&
+        incoming().keys().hasOnly(['actorUid', 'actorEmail', 'action', 'targetType', 'targetId', 'details', 'severity', 'createdAt']) &&
+        isValidAdminAuditLog(incoming()) && (
+          isSuperAdmin() || (
+            isSignedIn() &&
+            incoming().actorUid == request.auth.uid &&
+            incoming().action == 'UNAUTHORIZED_ADMIN_ATTEMPT'
+          )
+        );
+      allow update, delete: if false;
+    }
+  }
+}

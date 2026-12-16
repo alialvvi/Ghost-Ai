@@ -1,0 +1,331 @@
+{
+  "entities": {
+    "MemoryFact": {
+      "title": "MemoryFact",
+      "description": "Long-term personal assistant memory entry categorized by domain.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID" },
+        "category": { "type": "string", "enum": ["PERSONAL", "PREFERENCES", "FAMILY", "WORK", "VEHICLE"] },
+        "title": { "type": "string" },
+        "content": { "type": "string" },
+        "tags": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "category", "title", "content", "tags", "createdAt", "updatedAt"]
+    },
+    "NoteItem": {
+      "title": "NoteItem",
+      "description": "Persistent user note synced across devices.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "content": { "type": "string" },
+        "pinned": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "content", "pinned", "createdAt", "updatedAt"]
+    },
+    "TaskItem": {
+      "title": "TaskItem",
+      "description": "Actionable user task with priority and completion status.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "notes": { "type": "string" },
+        "completed": { "type": "boolean" },
+        "priority": { "type": "string", "enum": ["LOW", "MEDIUM", "HIGH"] },
+        "dueAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "notes", "completed", "priority", "createdAt", "updatedAt"]
+    },
+    "ReminderItem": {
+      "title": "ReminderItem",
+      "description": "Scheduled assistant reminder.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "triggerAtMillis": { "type": "integer" },
+        "repeatRule": { "type": "string", "enum": ["ONCE", "DAILY", "WEEKLY"] },
+        "enabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "triggerAtMillis", "repeatRule", "enabled", "createdAt", "updatedAt"]
+    },
+    "MacroRoutine": {
+      "title": "MacroRoutine",
+      "description": "Multi-step automation macro definition.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "category": { "type": "string" },
+        "stepsJson": { "type": "string" },
+        "requiresConfirmation": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "name", "description", "category", "stepsJson", "requiresConfirmation", "createdAt", "updatedAt"]
+    },
+    "ChatSession": {
+      "title": "ChatSession",
+      "description": "AI conversation session metadata.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "modelName": { "type": "string" },
+        "lastMessagePreview": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "modelName", "lastMessagePreview", "createdAt", "updatedAt"]
+    },
+    "CodingSession": {
+      "title": "CodingSession",
+      "description": "Saved Coding Studio workspace session.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "language": { "type": "string" },
+        "code": { "type": "string" },
+        "notes": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "language", "code", "notes", "createdAt", "updatedAt"]
+    },
+    "WikiEntry": {
+      "title": "WikiEntry",
+      "description": "Saved Living Wiki knowledge entry.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "topic": { "type": "string" },
+        "summary": { "type": "string" },
+        "body": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "topic", "summary", "body", "createdAt", "updatedAt"]
+    },
+    "AdminMember": {
+      "title": "AdminMember",
+      "description": "Authorized Super Admin roster record.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "role": { "type": "string", "enum": ["SUPER_ADMIN"] },
+        "active": { "type": "boolean" },
+        "addedBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "role", "active", "addedBy", "createdAt", "updatedAt"]
+    },
+    "AdminSecurityVault": {
+      "title": "AdminSecurityVault",
+      "description": "Server-stored PBKDF2-SHA256 Super Admin password verifier and lockout state (no plaintext/hardcoded secrets in APK).",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string" },
+        "ownerEmail": { "type": "string" },
+        "saltBase64": { "type": "string" },
+        "verifierHashBase64": { "type": "string" },
+        "algorithm": { "type": "string" },
+        "iterations": { "type": "integer" },
+        "failedAttempts": { "type": "integer" },
+        "lockoutUntilMillis": { "type": "integer" },
+        "passwordVersion": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "ownerEmail", "saltBase64", "verifierHashBase64", "algorithm", "iterations", "failedAttempts", "lockoutUntilMillis", "passwordVersion", "createdAt", "updatedAt"]
+    },
+    "RegisteredUser": {
+      "title": "RegisteredUser",
+      "description": "User account registration, trial tracking, suspension status, and active license summary.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "email": { "type": "string" },
+        "displayName": { "type": "string" },
+        "accountStatus": { "type": "string", "enum": ["ACTIVE", "SUSPENDED"] },
+        "entitlementType": { "type": "string", "enum": ["NONE", "TRIAL", "LICENSED"] },
+        "activeLicenseKey": { "type": "string" },
+        "licenseStatus": { "type": "string", "enum": ["NONE", "TRIAL_ACTIVE", "TRIAL_EXPIRED", "ACTIVE", "EXPIRED", "SUSPENDED", "REVOKED"] },
+        "trialStartedAtMillis": { "type": "integer" },
+        "trialExpiresAtMillis": { "type": "integer" },
+        "trialUsed": { "type": "boolean" },
+        "entitlementExpiresAtMillis": { "type": "integer" },
+        "lifetimeLicensed": { "type": "boolean" },
+        "primaryDeviceId": { "type": "string" },
+        "lastSeenAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "email", "displayName", "accountStatus", "entitlementType", "licenseStatus", "trialStartedAtMillis", "trialExpiresAtMillis", "trialUsed", "entitlementExpiresAtMillis", "lifetimeLicensed", "primaryDeviceId", "lastSeenAtMillis", "createdAt", "updatedAt"]
+    },
+    "RegisteredDevice": {
+      "title": "RegisteredDevice",
+      "description": "Registered Android device bound to a user and optional license key.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "deviceId": { "type": "string" },
+        "deviceModel": { "type": "string" },
+        "androidVersion": { "type": "string" },
+        "sdkInt": { "type": "integer" },
+        "appVersion": { "type": "string" },
+        "status": { "type": "string", "enum": ["ACTIVE", "REVOKED"] },
+        "boundLicenseKey": { "type": "string" },
+        "lastActiveAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "userEmail", "deviceId", "deviceModel", "androidVersion", "sdkInt", "appVersion", "status", "boundLicenseKey", "lastActiveAtMillis", "createdAt", "updatedAt"]
+    },
+    "LicenseRecord": {
+      "title": "LicenseRecord",
+      "description": "Server-verified software license key, duration, user/device binding, and cryptographic digest.",
+      "type": "object",
+      "properties": {
+        "licenseKey": { "type": "string" },
+        "planType": { "type": "string", "enum": ["7_DAYS", "15_DAYS", "30_DAYS", "90_DAYS", "180_DAYS", "365_DAYS", "LIFETIME", "CUSTOM"] },
+        "durationDays": { "type": "integer" },
+        "lifetime": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["ACTIVE", "EXPIRED", "SUSPENDED", "REVOKED", "DEACTIVATED"] },
+        "assignedUserId": { "type": "string" },
+        "assignedEmail": { "type": "string" },
+        "boundDeviceId": { "type": "string" },
+        "expiresAtMillis": { "type": "integer" },
+        "activatedAtMillis": { "type": "integer" },
+        "lastVerifiedAtMillis": { "type": "integer" },
+        "activationCount": { "type": "integer" },
+        "notes": { "type": "string" },
+        "signature": { "type": "string" },
+        "createdBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["licenseKey", "planType", "durationDays", "lifetime", "status", "assignedUserId", "assignedEmail", "boundDeviceId", "expiresAtMillis", "activatedAtMillis", "lastVerifiedAtMillis", "activationCount", "notes", "signature", "createdBy", "createdAt", "updatedAt"]
+    },
+    "LicenseHistoryEvent": {
+      "title": "LicenseHistoryEvent",
+      "description": "Activation or lifecycle change history event for a license key.",
+      "type": "object",
+      "properties": {
+        "action": { "type": "string" },
+        "actorUid": { "type": "string" },
+        "actorEmail": { "type": "string" },
+        "deviceId": { "type": "string" },
+        "details": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["action", "actorUid", "actorEmail", "deviceId", "details", "createdAt"]
+    },
+    "TrialAbuseLock": {
+      "title": "TrialAbuseLock",
+      "description": "Server-side hardware device lock preventing repeated free trial abuse across accounts.",
+      "type": "object",
+      "properties": {
+        "deviceId": { "type": "string" },
+        "firstUserId": { "type": "string" },
+        "lockedAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["deviceId", "firstUserId", "lockedAtMillis", "createdAt"]
+    },
+    "GlobalAppConfig": {
+      "title": "GlobalAppConfig",
+      "description": "Super Admin managed Custom Ghost Identity, branding, voice defaults, and Trial System settings.",
+      "type": "object",
+      "properties": {
+        "assistantName": { "type": "string" },
+        "greetingBanner": { "type": "string" },
+        "defaultWakeWord": { "type": "string" },
+        "personalityPrompt": { "type": "string" },
+        "maleVoicePitch": { "type": "number" },
+        "maleVoiceRate": { "type": "number" },
+        "appTagline": { "type": "string" },
+        "splashHeadline": { "type": "string" },
+        "splashSubtitle": { "type": "string" },
+        "allowUserAssistantRename": { "type": "boolean" },
+        "trialEnabled": { "type": "boolean" },
+        "trialDurationDays": { "type": "integer" },
+        "trialEligibilityMode": { "type": "string", "enum": ["ALL_NEW_USERS", "VERIFIED_ONLY", "ADMIN_INVITE_ONLY"] },
+        "updatedBy": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["assistantName", "greetingBanner", "defaultWakeWord", "personalityPrompt", "maleVoicePitch", "maleVoiceRate", "appTagline", "splashHeadline", "splashSubtitle", "allowUserAssistantRename", "trialEnabled", "trialDurationDays", "trialEligibilityMode", "updatedBy", "updatedAt"]
+    },
+    "ApkRelease": {
+      "title": "ApkRelease",
+      "description": "APK release metadata, changelog, signing status, and distribution download URL.",
+      "type": "object",
+      "properties": {
+        "versionName": { "type": "string" },
+        "versionCode": { "type": "integer" },
+        "releaseNotes": { "type": "string" },
+        "buildStatus": { "type": "string", "enum": ["PUBLISHED", "STAGED", "ARCHIVED", "BUILDING"] },
+        "downloadUrl": { "type": "string" },
+        "signingStatus": { "type": "string" },
+        "minAndroidSdk": { "type": "integer" },
+        "releasedAtMillis": { "type": "integer" },
+        "publishedBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["versionName", "versionCode", "releaseNotes", "buildStatus", "downloadUrl", "signingStatus", "minAndroidSdk", "releasedAtMillis", "publishedBy", "createdAt", "updatedAt"]
+    },
+    "AdminAuditLog": {
+      "title": "AdminAuditLog",
+      "description": "Immutable security and administrative audit trail.",
+      "type": "object",
+      "properties": {
+        "actorUid": { "type": "string" },
+        "actorEmail": { "type": "string" },
+        "action": { "type": "string" },
+        "targetType": { "type": "string" },
+        "targetId": { "type": "string" },
+        "details": { "type": "string" },
+        "severity": { "type": "string", "enum": ["INFO", "WARN", "CRITICAL"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorUid", "actorEmail", "action", "targetType", "targetId", "details", "severity", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/memories/{memoryId}": { "schema": { "$ref": "#/entities/MemoryFact" }, "description": "User-scoped long-term memory facts." },
+    "/users/{userId}/notes/{noteId}": { "schema": { "$ref": "#/entities/NoteItem" }, "description": "User-scoped notes." },
+    "/users/{userId}/tasks/{taskId}": { "schema": { "$ref": "#/entities/TaskItem" }, "description": "User-scoped tasks." },
+    "/users/{userId}/reminders/{reminderId}": { "schema": { "$ref": "#/entities/ReminderItem" }, "description": "User-scoped scheduled reminders." },
+    "/users/{userId}/macros/{macroId}": { "schema": { "$ref": "#/entities/MacroRoutine" }, "description": "User-scoped custom automation macros." },
+    "/users/{userId}/chatSessions/{sessionId}": { "schema": { "$ref": "#/entities/ChatSession" }, "description": "User-scoped AI chat sessions." },
+    "/users/{userId}/codingSessions/{sessionId}": { "schema": { "$ref": "#/entities/CodingSession" }, "description": "User-scoped Coding Studio sessions." },
+    "/users/{userId}/wikiEntries/{entryId}": { "schema": { "$ref": "#/entities/WikiEntry" }, "description": "User-scoped Living Wiki knowledge entries." },
+    "/admins/{adminUid}": { "schema": { "$ref": "#/entities/AdminMember" }, "description": "Super Admin allowlist documents." },
+    "/adminSecurity/{vaultId}": { "schema": { "$ref": "#/entities/AdminSecurityVault" }, "description": "Super Admin PBKDF2 password verifier and lockout state." },
+    "/registeredUsers/{userId}": { "schema": { "$ref": "#/entities/RegisteredUser" }, "description": "Registered users, trial state, suspension, and active license state." },
+    "/registeredDevices/{deviceDocId}": { "schema": { "$ref": "#/entities/RegisteredDevice" }, "description": "Registered devices bound to users and licenses." },
+    "/licenses/{licenseId}": { "schema": { "$ref": "#/entities/LicenseRecord" }, "description": "Generated license keys and binding metadata." },
+    "/licenses/{licenseId}/history/{eventId}": { "schema": { "$ref": "#/entities/LicenseHistoryEvent" }, "description": "Activation and lifecycle history per license." },
+    "/trialAbuseLocks/{deviceHash}": { "schema": { "$ref": "#/entities/TrialAbuseLock" }, "description": "Hardware device trial lock preventing repeat free trials." },
+    "/appConfig/{configId}": { "schema": { "$ref": "#/entities/GlobalAppConfig" }, "description": "Global Custom Ghost Identity and Trial policy." },
+    "/apkReleases/{releaseId}": { "schema": { "$ref": "#/entities/ApkRelease" }, "description": "Published APK release records and download URLs." },
+    "/adminAuditLogs/{logId}": { "schema": { "$ref": "#/entities/AdminAuditLog" }, "description": "Immutable Super Admin audit log entries." }
+  }
+}

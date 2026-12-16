@@ -1,0 +1,20 @@
+GHOST AI — Android Build Information
+====================================
+App Name       : GHOST AI
+Build Status   : TEST BUILD (Debug Signed)
+Package Name   : com.ghostai.assistant
+Version        : 1.0 (versionCode 1)
+Minimum SDK    : API 26 (Android 8.0+)
+Java / Gradle  : Java 17 / Gradle Wrapper
+Build Date     : 2026-12-16 15:35:50 UTC
+APK File       : GHOST_AI_TEST_BUILD.apk
+APK Size       : 35037848 bytes
+APK SHA-256    : 63f63f40c7ceacc4cb166cf1d92bac09dce526f4a507d21466c55589882a3495
+
+Signing Notice:
+TEST BUILD ONLY — Signed with Android Debug Certificate.
+This build is NOT signed with a production upload keystore and is NOT production-ready for Google Play.
+To produce a production release build on GitHub Actions, configure GitHub Secrets:
+  - KEYSTORE_BASE64 (base64 of your private my-upload-key.jks with alias "upload")
+  - STORE_PASSWORD
+  - KEY_PASSWORD

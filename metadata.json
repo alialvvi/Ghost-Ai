@@ -1,0 +1,6 @@
+{
+  "name": "GHOST AI",
+  "description": "Native Android personal AI assistant with Gemini AI Logic, male Ghost Voice, phone control, accessibility automation, live vision, camera intelligence, encrypted memory/backup, macros, and advanced workspaces.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
