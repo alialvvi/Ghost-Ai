@@ -31,13 +31,69 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Accept Android SDK Licenses & Install Build Tools 36
+      - name: Configure Android SDK (Official Command-Line Tools)
+        shell: bash
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          set -e
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ] || [ ! -w "$SDK_ROOT" ]; then
+            SDK_ROOT="${RUNNER_TEMP}/android-sdk"
+            mkdir -p "$SDK_ROOT"
+          fi
+
+          # Check if an existing sdkmanager binary actually executes cleanly without parsing fragile version strings
+          SDKMANAGER=""
+          for candidate in \
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager; do
+            if [ -x "$candidate" ] && "$candidate" --sdk_root="$SDK_ROOT" --version >/dev/null 2>&1; then
+              SDKMANAGER="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "Valid preinstalled sdkmanager unavailable; installing official Android command-line tools..."
+            CMDLINETOOLS_ZIP="$(curl -fsSL https://dl.google.com/android/repository/repository2-1.xml \
+              | grep -oE 'commandlinetools-linux-[0-9]+_latest\.zip' | head -n 1 || true)"
+            if [ -z "$CMDLINETOOLS_ZIP" ]; then
+              CMDLINETOOLS_ZIP="commandlinetools-linux-11076708_latest.zip"
+            fi
+            DL_ZIP="${RUNNER_TEMP}/cmdline-tools.zip"
+            TMP_EXTRACT="${RUNNER_TEMP}/cmdline-tools-extract"
+            rm -rf "$TMP_EXTRACT"
+            mkdir -p "$TMP_EXTRACT" "$SDK_ROOT/cmdline-tools"
+            curl -fsSL "https://dl.google.com/android/repository/${CMDLINETOOLS_ZIP}" -o "$DL_ZIP"
+            unzip -q "$DL_ZIP" -d "$TMP_EXTRACT"
+            rm -rf "$SDK_ROOT/cmdline-tools/latest"
+            mv "$TMP_EXTRACT/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+            rm -f "$DL_ZIP"
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          else
+            echo "Reusing valid preinstalled Android SDK at $SDK_ROOT ($SDKMANAGER)"
+          fi
+
+          chmod +x "$SDKMANAGER"
+
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+            "platform-tools" \
+            "build-tools;36.0.0" \
+            "platforms;android-36"
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platforms;android-36.1" || true
+
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/build-tools/36.0.0" >> "$GITHUB_PATH"
 
       - name: Setup Gradle & Wrapper
         uses: gradle/actions/setup-gradle@v4
@@ -84,7 +140,7 @@ jobs:
               fi
             fi
 
-            ./gradlew assembleDebug --no-daemon --stacktrace
+            ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
             RAW_APK="app/build/outputs/apk/debug/app-debug.apk"
             if [ ! -s "$RAW_APK" ]; then
