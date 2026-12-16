@@ -26,7 +26,10 @@ data class GhostSettings(
     val voicePitch: Float = 0.72f, // Deep male personality
     val voiceRate: Float = 0.94f,
     val preferredMaleVoiceName: String = "",
+    val geminiSpeechVoiceName: String = "Charon",
+    val neuralVoiceEnabled: Boolean = true,
     val wakeWord: String = "Hey Ghost",
+    val wakeWordRequiredInHandsFree: Boolean = false,
     val handsFreeListeningEnabled: Boolean = false,
     val autoSpeakReplies: Boolean = true,
     val floatingOverlayEnabled: Boolean = false,
@@ -47,7 +50,10 @@ class GhostPreferencesRepository(private val context: Context) {
         val VOICE_PITCH = floatPreferencesKey("voice_pitch")
         val VOICE_RATE = floatPreferencesKey("voice_rate")
         val PREFERRED_MALE_VOICE = stringPreferencesKey("preferred_male_voice")
+        val GEMINI_SPEECH_VOICE = stringPreferencesKey("gemini_speech_voice")
+        val NEURAL_VOICE_ENABLED = booleanPreferencesKey("neural_voice_enabled")
         val WAKE_WORD = stringPreferencesKey("wake_word")
+        val WAKE_WORD_REQUIRED_HANDS_FREE = booleanPreferencesKey("wake_word_required_hands_free")
         val HANDS_FREE_LISTENING = booleanPreferencesKey("hands_free_listening")
         val AUTO_SPEAK = booleanPreferencesKey("auto_speak")
         val FLOATING_OVERLAY = booleanPreferencesKey("floating_overlay")
@@ -69,7 +75,10 @@ class GhostPreferencesRepository(private val context: Context) {
             voicePitch = (prefs[Keys.VOICE_PITCH] ?: 0.72f).coerceIn(0.55f, 0.90f),
             voiceRate = (prefs[Keys.VOICE_RATE] ?: 0.94f).coerceIn(0.70f, 1.30f),
             preferredMaleVoiceName = prefs[Keys.PREFERRED_MALE_VOICE] ?: "",
+            geminiSpeechVoiceName = prefs[Keys.GEMINI_SPEECH_VOICE] ?: "Charon",
+            neuralVoiceEnabled = prefs[Keys.NEURAL_VOICE_ENABLED] ?: true,
             wakeWord = prefs[Keys.WAKE_WORD] ?: "Hey Ghost",
+            wakeWordRequiredInHandsFree = prefs[Keys.WAKE_WORD_REQUIRED_HANDS_FREE] ?: false,
             handsFreeListeningEnabled = prefs[Keys.HANDS_FREE_LISTENING] ?: false,
             autoSpeakReplies = prefs[Keys.AUTO_SPEAK] ?: true,
             floatingOverlayEnabled = prefs[Keys.FLOATING_OVERLAY] ?: false,
@@ -94,7 +103,10 @@ class GhostPreferencesRepository(private val context: Context) {
             prefs[Keys.VOICE_PITCH] = updated.voicePitch.coerceIn(0.55f, 0.90f)
             prefs[Keys.VOICE_RATE] = updated.voiceRate.coerceIn(0.70f, 1.30f)
             prefs[Keys.PREFERRED_MALE_VOICE] = updated.preferredMaleVoiceName
+            prefs[Keys.GEMINI_SPEECH_VOICE] = updated.geminiSpeechVoiceName.ifBlank { "Charon" }
+            prefs[Keys.NEURAL_VOICE_ENABLED] = updated.neuralVoiceEnabled
             prefs[Keys.WAKE_WORD] = updated.wakeWord.ifBlank { "Hey Ghost" }
+            prefs[Keys.WAKE_WORD_REQUIRED_HANDS_FREE] = updated.wakeWordRequiredInHandsFree
             prefs[Keys.HANDS_FREE_LISTENING] = updated.handsFreeListeningEnabled
             prefs[Keys.AUTO_SPEAK] = updated.autoSpeakReplies
             prefs[Keys.FLOATING_OVERLAY] = updated.floatingOverlayEnabled

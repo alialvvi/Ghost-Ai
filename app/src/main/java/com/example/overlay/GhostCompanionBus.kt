@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.asStateFlow
 enum class CompanionOrbState(val label: String) {
     IDLE("IDLE"),
     LISTENING("LISTENING"),
+    PAUSED("PAUSED"),
     THINKING("THINKING"),
     SPEAKING("SPEAKING"),
     ERROR("ERROR")
@@ -18,6 +19,8 @@ enum class CompanionOrbState(val label: String) {
 
 interface CompanionCommandHandler {
     fun onStartListeningFromCompanion()
+    fun onPauseListeningFromCompanion()
+    fun onResumeListeningFromCompanion()
     fun onStopListeningFromCompanion()
     fun onToggleMicMuteFromCompanion()
 }
@@ -28,6 +31,7 @@ object GhostCompanionBus {
     private const val KEY_POS_X = "orb_pos_x"
     private const val KEY_POS_Y = "orb_pos_y"
     private const val KEY_MIC_MUTED = "companion_mic_muted"
+    private const val KEY_CUSTOM_USER_NAME = "companion_custom_user_name"
 
     private val _orbState = MutableStateFlow(CompanionOrbState.IDLE)
     val orbState: StateFlow<CompanionOrbState> = _orbState.asStateFlow()
@@ -53,12 +57,17 @@ object GhostCompanionBus {
     private val _position = MutableStateFlow(24 to 260)
     val position: StateFlow<Pair<Int, Int>> = _position.asStateFlow()
 
+    private val _customUserName = MutableStateFlow("")
+    val customUserName: StateFlow<String> = _customUserName.asStateFlow()
+
     @Volatile
     private var activeHandler: CompanionCommandHandler? = null
 
     fun registerHandler(handler: CompanionCommandHandler?) {
         activeHandler = handler
     }
+
+    fun hasRegisteredHandler(): Boolean = activeHandler != null
 
     fun updateState(
         state: CompanionOrbState,
@@ -99,12 +108,25 @@ object GhostCompanionBus {
         }
     }
 
+    fun setCustomUserName(context: Context, customName: String) {
+        val clean = com.example.data.preferences.GhostCustomNameVault.sanitizeCustomName(customName)
+        _customUserName.value = clean
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_CUSTOM_USER_NAME, clean)
+            .apply()
+    }
+
     fun loadSavedState(context: Context): Pair<Int, Int> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val x = prefs.getInt(KEY_POS_X, 24)
         val y = prefs.getInt(KEY_POS_Y, 260)
         _position.value = x to y
         _isMicMuted.value = prefs.getBoolean(KEY_MIC_MUTED, false)
+        _customUserName.value = com.example.data.preferences.GhostCustomNameVault.sanitizeCustomName(
+            prefs.getString(KEY_CUSTOM_USER_NAME, "").orEmpty()
+        )
         return x to y
     }
 
@@ -138,6 +160,38 @@ object GhostCompanionBus {
         } else {
             val intent = Intent(context, GhostVoiceService::class.java).apply {
                 action = GhostVoiceService.ACTION_COMPANION_LISTEN
+            }
+            startServiceSafely(context, intent)
+        }
+    }
+
+    fun dispatchPauseListening(context: Context) {
+        val handler = activeHandler
+        if (handler != null) {
+            handler.onPauseListeningFromCompanion()
+        } else {
+            val intent = Intent(context, GhostVoiceService::class.java).apply {
+                action = GhostVoiceService.ACTION_PAUSE
+            }
+            startServiceSafely(context, intent)
+        }
+    }
+
+    fun dispatchResumeListening(context: Context) {
+        if (_isMicMuted.value) {
+            updateState(
+                CompanionOrbState.ERROR,
+                status = "Microphone is muted",
+                error = "Unmute microphone in Companion controls before resuming."
+            )
+            return
+        }
+        val handler = activeHandler
+        if (handler != null) {
+            handler.onResumeListeningFromCompanion()
+        } else {
+            val intent = Intent(context, GhostVoiceService::class.java).apply {
+                action = GhostVoiceService.ACTION_RESUME
             }
             startServiceSafely(context, intent)
         }

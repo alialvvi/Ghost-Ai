@@ -1,18 +1,46 @@
 package com.example.ui.navigation
 
+import android.Manifest
+import android.app.Activity
+import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Chat
+import androidx.compose.material.icons.automirrored.outlined.ExitToApp
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
@@ -21,11 +49,17 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.ai.GhostPersonaFormatter
+import com.example.ui.components.*
 import com.example.ui.screens.*
 import com.example.ui.theme.*
+import com.example.viewmodel.AiStreamState
 import com.example.viewmodel.GhostAdminViewModel
 import com.example.viewmodel.GhostViewModel
 import com.example.viewmodel.PendingSensitiveAction
+import com.example.voice.VoiceLoopState
+import kotlin.math.abs
+import kotlin.math.sin
 
 object GhostRoute {
     const val DASHBOARD = "dashboard"
@@ -48,6 +82,7 @@ object GhostRoute {
     const val COMPANION = "floating_companion"
     const val BATTERY_BACKGROUND = "battery_background"
     const val SETTINGS = "settings"
+    const val AI_API_SETTINGS = "ai_api_settings"
     const val DIAGNOSTICS = "diagnostics"
     const val NOTIFICATIONS = "notifications"
     const val ADMIN = "super_admin"
@@ -146,6 +181,14 @@ fun GhostMainShell(
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
+    var showBackCompanionOverlay by remember { mutableStateOf(false) }
+
+    // Pressing Back on Home (Dashboard) launches the animated AI assistant companion overlay
+    // instead of dropping to a plain circle or quitting abruptly.
+    BackHandler(enabled = currentRoute == GhostRoute.DASHBOARD && pendingAction == null) {
+        showBackCompanionOverlay = !showBackCompanionOverlay
+    }
+
     LaunchedEffect(startRouteOverride) {
         if (!startRouteOverride.isNullOrBlank() && startRouteOverride != currentRoute) {
             navController.navigate(startRouteOverride) {
@@ -166,7 +209,7 @@ fun GhostMainShell(
         val (title, body) = when (action) {
             is PendingSensitiveAction.Call -> "Confirm Phone Call" to "Initiate a call to \"${action.target}\"?"
             is PendingSensitiveAction.WhatsApp -> "Confirm WhatsApp Action" to "Open WhatsApp message to \"${action.target}\":\n\"${action.message}\""
-            is PendingSensitiveAction.Sms -> "Confirm SMS Dispatch" to "Send SMS to \"${action.target}\":\n\"${action.message}\""
+            is PendingSensitiveAction.Sms -> "Confirm SMS Dispatch" to "Open SMS composer for \"${action.target}\":\n\"${action.message}\""
             is PendingSensitiveAction.RunMacro -> "Confirm Macro Execution" to "Execute macro \"${action.macro.name}\" (${action.macro.description})?"
         }
         AlertDialog(
@@ -189,6 +232,7 @@ fun GhostMainShell(
     }
 
     fun navigateTo(route: String) {
+        showBackCompanionOverlay = false
         navController.navigate(route) {
             launchSingleTop = true
         }
@@ -225,6 +269,7 @@ fun GhostMainShell(
                             NavigationBarItem(
                                 selected = selected,
                                 onClick = {
+                                    showBackCompanionOverlay = false
                                     navController.navigate(tab.route) {
                                         popUpTo(GhostRoute.DASHBOARD) { saveState = true }
                                         launchSingleTop = true
@@ -262,6 +307,7 @@ fun GhostMainShell(
                             NavigationRailItem(
                                 selected = selected,
                                 onClick = {
+                                    showBackCompanionOverlay = false
                                     navController.navigate(tab.route) {
                                         popUpTo(GhostRoute.DASHBOARD) { saveState = true }
                                         launchSingleTop = true
@@ -368,7 +414,14 @@ fun GhostMainShell(
                         SettingsScreen(
                             viewModel = viewModel,
                             onBack = { navController.popBackStack() },
+                            onOpenAiApiSettings = { navigateTo(GhostRoute.AI_API_SETTINGS) },
                             onSignedOut = onSignedOut
+                        )
+                    }
+                    composable(GhostRoute.AI_API_SETTINGS) {
+                        AiApiSettingsScreen(
+                            viewModel = viewModel,
+                            onBack = { navController.popBackStack() }
                         )
                     }
                     composable(GhostRoute.DIAGNOSTICS) {
@@ -385,6 +438,252 @@ fun GhostMainShell(
                         )
                     }
                 }
+            }
+        }
+
+        // Animated Floating AI Assistant Companion Overlay (triggered on Dashboard Back)
+        AnimatedVisibility(
+            visible = showBackCompanionOverlay,
+            enter = fadeIn(tween(200)) + scaleIn(initialScale = 0.90f, animationSpec = tween(220)),
+            exit = fadeOut(tween(160)) + scaleOut(targetScale = 0.92f, animationSpec = tween(160))
+        ) {
+            AnimatedBackCompanionOverlay(
+                viewModel = viewModel,
+                onDismiss = { showBackCompanionOverlay = false },
+                onOpenVoiceHud = {
+                    showBackCompanionOverlay = false
+                    navigateTo(GhostRoute.VOICE)
+                },
+                onExitApp = {
+                    showBackCompanionOverlay = false
+                    (context as? Activity)?.finish()
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun AnimatedBackCompanionOverlay(
+    viewModel: GhostViewModel,
+    onDismiss: () -> Unit,
+    onOpenVoiceHud: () -> Unit,
+    onExitApp: () -> Unit
+) {
+    val context = LocalContext.current
+    val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
+    val voiceLoopState by viewModel.voiceLoopState.collectAsStateWithLifecycle()
+    val isHandsFreeActive by viewModel.isHandsFreeActive.collectAsStateWithLifecycle()
+    val isHandsFreePaused by viewModel.isHandsFreePaused.collectAsStateWithLifecycle()
+    val isListening by viewModel.isListening.collectAsStateWithLifecycle()
+    val isSpeaking by viewModel.isSpeaking.collectAsStateWithLifecycle()
+    val rms by viewModel.voiceRms.collectAsStateWithLifecycle()
+    val transcript by viewModel.partialTranscript.collectAsStateWithLifecycle()
+    val streamState by viewModel.chatStreamState.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+
+    val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) viewModel.startHandsFreeListening()
+    }
+
+    val orbVisualState = remember(isOnline, voiceLoopState, streamState) {
+        when {
+            voiceLoopState == VoiceLoopState.LISTENING -> GhostAssistantState.LISTENING
+            voiceLoopState == VoiceLoopState.PROCESSING ||
+                streamState is AiStreamState.Loading ||
+                streamState is AiStreamState.Streaming -> GhostAssistantState.THINKING
+            voiceLoopState == VoiceLoopState.SPEAKING -> GhostAssistantState.SPEAKING
+            !isOnline -> GhostAssistantState.OFFLINE
+            else -> GhostAssistantState.ONLINE
+        }
+    }
+
+    val statusLabel = when {
+        voiceLoopState == VoiceLoopState.LISTENING -> "LISTENING HANDS-FREE"
+        voiceLoopState == VoiceLoopState.PAUSED || isHandsFreePaused -> "PAUSED"
+        voiceLoopState == VoiceLoopState.PROCESSING || streamState is AiStreamState.Loading -> "PROCESSING"
+        voiceLoopState == VoiceLoopState.SPEAKING -> "SPEAKING"
+        !isOnline -> "OFFLINE READY"
+        else -> "GHOST AI COMPANION"
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.80f))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onDismiss
+            )
+            .padding(20.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = 420.dp)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(28.dp))
+                .background(
+                    Brush.verticalGradient(
+                        listOf(GhostCharcoalElevated, GhostPureBlack)
+                    )
+                )
+                .border(1.5.dp, GhostCrimsonBright.copy(alpha = 0.85f), RoundedCornerShape(28.dp))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {}
+                )
+                .padding(20.dp)
+                .testTag("back_companion_overlay"),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                StatusBadge(
+                    label = statusLabel,
+                    active = voiceLoopState != VoiceLoopState.PAUSED && isOnline,
+                    activeColor = if (voiceLoopState == VoiceLoopState.LISTENING || voiceLoopState == VoiceLoopState.SPEAKING) {
+                        GhostCrimsonBright
+                    } else {
+                        GhostSuccess
+                    },
+                    inactiveColor = GhostWarning
+                )
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Outlined.Close, contentDescription = "Close Companion", tint = GhostSilver)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            GhostVoiceOrb(
+                state = orbVisualState,
+                rms = rms,
+                size = 164.dp,
+                onClick = {
+                    val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                        PackageManager.PERMISSION_GRANTED
+                    when {
+                        !hasMic -> micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        isHandsFreePaused -> viewModel.resumeHandsFreeListening()
+                        isHandsFreeActive -> viewModel.pauseHandsFreeListening()
+                        else -> viewModel.startHandsFreeListening()
+                    }
+                },
+                modifier = Modifier.testTag("back_companion_orb")
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(42.dp)
+            ) {
+                val barCount = 24
+                val gap = 5.dp.toPx()
+                val barW = (size.width - gap * (barCount - 1)) / barCount
+                val level = when {
+                    isListening -> rms.coerceAtLeast(0.28f)
+                    isSpeaking -> rms.coerceAtLeast(0.58f)
+                    voiceLoopState == VoiceLoopState.PROCESSING -> 0.38f
+                    isHandsFreePaused -> 0.06f
+                    else -> 0.14f
+                }
+                for (i in 0 until barCount) {
+                    val wave = abs(sin((i * 0.50f) + level * 6.5f))
+                    val barH = (size.height * (0.14f + 0.86f * level * wave)).coerceIn(5f, size.height)
+                    val x = i * (barW + gap)
+                    val y = (size.height - barH) / 2f
+                    drawRoundRect(
+                        color = if (i % 4 == 0) GhostWhite else GhostCrimsonBright,
+                        topLeft = Offset(x, y),
+                        size = Size(barW, barH),
+                        cornerRadius = CornerRadius(6f, 6f)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Text(
+                text = when {
+                    transcript.isNotBlank() -> "\"$transcript\""
+                    isHandsFreePaused -> GhostPersonaFormatter.formatPausedMessage(settings.userNickname, settings.languageMode)
+                    isHandsFreeActive -> GhostPersonaFormatter.formatListeningAcknowledgement(settings.userNickname, settings.languageMode)
+                    settings.userNickname.isNotBlank() ->
+                        "Ready for you, ${settings.userNickname}. Tap the orb or Hands-Free to talk."
+                    else -> "Tap the orb or Hands-Free to speak with GHOST AI."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = GhostOffWhite,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                GhostPrimaryButton(
+                    text = when {
+                        isHandsFreePaused -> "Resume"
+                        isHandsFreeActive -> "Pause"
+                        else -> "Hands-Free"
+                    },
+                    icon = when {
+                        isHandsFreePaused -> Icons.Outlined.PlayArrow
+                        isHandsFreeActive -> Icons.Outlined.Pause
+                        else -> Icons.Outlined.Mic
+                    },
+                    modifier = Modifier.weight(1f),
+                    testTag = "back_companion_primary_btn",
+                    onClick = {
+                        val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                            PackageManager.PERMISSION_GRANTED
+                        when {
+                            !hasMic -> micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            isHandsFreePaused -> viewModel.resumeHandsFreeListening()
+                            isHandsFreeActive -> viewModel.pauseHandsFreeListening()
+                            else -> viewModel.startHandsFreeListening()
+                        }
+                    }
+                )
+                GhostOutlinedButton(
+                    text = "Stop",
+                    icon = Icons.Outlined.StopCircle,
+                    enabled = isHandsFreeActive || isSpeaking || isListening,
+                    modifier = Modifier.weight(0.75f),
+                    onClick = { viewModel.stopHandsFreeListening() }
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                GhostOutlinedButton(
+                    text = "Voice HUD",
+                    icon = Icons.Outlined.GraphicEq,
+                    modifier = Modifier.weight(1f),
+                    onClick = onOpenVoiceHud
+                )
+                GhostOutlinedButton(
+                    text = "Exit App",
+                    icon = Icons.AutoMirrored.Outlined.ExitToApp,
+                    modifier = Modifier.weight(1f).testTag("back_companion_exit_btn"),
+                    onClick = onExitApp
+                )
             }
         }
     }

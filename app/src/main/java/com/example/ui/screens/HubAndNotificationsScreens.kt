@@ -157,7 +157,6 @@ fun ProfileHubScreen(
     var licenseDraft by remember { mutableStateOf("") }
     var showEditProfileDialog by remember { mutableStateOf(false) }
     var editNameDraft by remember(user?.displayName) { mutableStateOf(user?.displayName.orEmpty()) }
-    var editNicknameDraft by remember(settings.userNickname) { mutableStateOf(settings.userNickname) }
 
     var showChangePasswordDialog by remember { mutableStateOf(false) }
     var currentPwdDraft by remember { mutableStateOf("") }
@@ -183,18 +182,15 @@ fun ProfileHubScreen(
                     OutlinedTextField(
                         value = editNameDraft,
                         onValueChange = { editNameDraft = it },
-                        label = { Text("Full Name") },
+                        label = { Text("Firebase Account Full Name") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth().testTag("edit_profile_name_input"),
                         colors = ghostTextFieldColors()
                     )
-                    OutlinedTextField(
-                        value = editNicknameDraft,
-                        onValueChange = { editNicknameDraft = it },
-                        label = { Text("Assistant Greeting Nickname") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth().testTag("edit_profile_nickname_input"),
-                        colors = ghostTextFieldColors()
+                    Text(
+                        "To change what Ghost AI calls you without affecting your Firebase account, go to Settings > Personalization.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = GhostSilver
                     )
                 }
             },
@@ -208,7 +204,6 @@ fun ProfileHubScreen(
                         profileSuccess = null
                         scope.launch {
                             val res = updateUserDisplayName(editNameDraft)
-                            viewModel.updateSettings { it.copy(userNickname = editNicknameDraft.trim()) }
                             if (res.isSuccess) {
                                 adminViewModel?.repo?.ensureUserAndDeviceRegistered()
                                 user = Firebase.auth.currentUser
@@ -435,7 +430,7 @@ fun ProfileHubScreen(
                         )
                         if (settings.userNickname.isNotBlank()) {
                             Text(
-                                "Nickname: ${settings.userNickname}",
+                                "Ghost AI calls you: ${settings.userNickname}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = GhostCrimsonBright
                             )
@@ -476,7 +471,6 @@ fun ProfileHubScreen(
                         modifier = Modifier.weight(1f).testTag("profile_edit_button"),
                         onClick = {
                             editNameDraft = user?.displayName.orEmpty()
-                            editNicknameDraft = settings.userNickname
                             showEditProfileDialog = true
                         }
                     )

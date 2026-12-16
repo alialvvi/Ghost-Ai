@@ -194,6 +194,8 @@ object EncryptedBackupManager {
             put("cloudSyncEnabled", payload.settings.cloudSyncEnabled)
             put("confirmSensitiveActions", payload.settings.confirmSensitiveActions)
             put("weatherCity", payload.settings.weatherCity)
+            put("customAssistantName", payload.settings.customAssistantName)
+            put("userNickname", payload.settings.userNickname)
         })
 
         return root.toString()
@@ -272,7 +274,9 @@ object EncryptedBackupManager {
             autoSpeakReplies = s.optBoolean("autoSpeakReplies", true),
             cloudSyncEnabled = s.optBoolean("cloudSyncEnabled", true),
             confirmSensitiveActions = s.optBoolean("confirmSensitiveActions", true),
-            weatherCity = s.optString("weatherCity", "Karachi")
+            weatherCity = s.optString("weatherCity", "Karachi"),
+            customAssistantName = s.optString("customAssistantName", ""),
+            userNickname = s.optString("userNickname", "")
         )
 
         return GhostBackupPayload(

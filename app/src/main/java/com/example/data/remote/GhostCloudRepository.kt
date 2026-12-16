@@ -64,6 +64,60 @@ class GhostCloudRepository(private val db: FirebaseFirestore) {
         )
     }
 
+    suspend fun syncCustomUserName(customName: String): Result<Unit> {
+        val clean = com.example.data.preferences.GhostCustomNameVault.sanitizeCustomName(customName)
+        if (clean.isEmpty()) {
+            return clearCustomUserName()
+        }
+        return upsertDocument(
+            subcollection = "memories",
+            docId = CUSTOM_USER_NAME_DOC_ID,
+            createPayload = { uid ->
+                mapOf(
+                    "userId" to uid,
+                    "category" to "PREFERENCES",
+                    "title" to "What should Ghost AI call you?",
+                    "content" to clean,
+                    "tags" to listOf("personalization", "custom_user_name"),
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            },
+            updatePayload = mapOf(
+                "category" to "PREFERENCES",
+                "title" to "What should Ghost AI call you?",
+                "content" to clean,
+                "tags" to listOf("personalization", "custom_user_name"),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        )
+    }
+
+    suspend fun clearCustomUserName(): Result<Unit> {
+        return deleteDocument("memories", CUSTOM_USER_NAME_DOC_ID)
+    }
+
+    suspend fun fetchCustomUserName(): Result<String> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/memories/$CUSTOM_USER_NAME_DOC_ID"
+        return try {
+            val uid = requireUserId()
+            val ref = db.collection("users").document(uid).collection("memories").document(CUSTOM_USER_NAME_DOC_ID)
+            docPath = ref.path
+            val snap = ref.get().await()
+            val raw = if (snap.exists()) snap.getString("content").orEmpty() else ""
+            Result.success(com.example.data.preferences.GhostCustomNameVault.sanitizeCustomName(raw))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, docPath)
+            Result.failure(e)
+        }
+    }
+
+    companion object {
+        const val CUSTOM_USER_NAME_DOC_ID = "pref_custom_user_name"
+    }
+
     suspend fun syncMemory(fact: MemoryFactEntity): Result<Unit> {
         val tags = fact.tagsCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }.take(10)
         return upsertDocument(

@@ -1,6 +1,9 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -43,9 +46,14 @@ fun PhoneAutomationScreen(
     var replyTargetKey by remember { mutableStateOf<String?>(null) }
     var replyText by remember { mutableStateOf("") }
 
-    val contacts = remember(contactQuery) { viewModel.comms.lookupContacts(contactQuery) }
-    val missedCalls = remember { viewModel.comms.getRecentCalls(missedOnly = true) }
-    val recentSms = remember { viewModel.comms.readRecentSms() }
+    var contactsPermGranted by remember { mutableStateOf(viewModel.comms.hasPermission(Manifest.permission.READ_CONTACTS)) }
+    val contactsPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        contactsPermGranted = granted
+        viewModel.refreshPermissions()
+    }
+    val contacts = remember(contactQuery, contactsPermGranted) {
+        if (contactsPermGranted) viewModel.comms.lookupContacts(contactQuery) else emptyList()
+    }
 
     if (replyTargetKey != null) {
         AlertDialog(
@@ -309,34 +317,35 @@ fun PhoneAutomationScreen(
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = contactQuery,
-                    onValueChange = { contactQuery = it },
-                    placeholder = { Text("Lookup device contacts (requires Contacts perm)...", color = GhostSilver) },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    colors = ghostTextFieldColors()
-                )
-                if (contacts.isNotEmpty()) {
-                    contacts.take(4).forEach { c ->
-                        TextButton(onClick = { commTarget = c.phoneNumber }) {
-                            Text("${c.name} (${c.phoneNumber})", color = GhostOffWhite)
-                        }
-                    }
-                }
-                if (missedCalls.isNotEmpty()) {
-                    Text(
-                        "Recent Missed Calls: ${missedCalls.take(3).joinToString { it.name.ifBlank { it.number } }}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = GhostCrimsonBright
+                if (!contactsPermGranted) {
+                    GhostOutlinedButton(
+                        text = "Allow Contacts Lookup",
+                        icon = Icons.Outlined.Contacts,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { contactsPermLauncher.launch(Manifest.permission.READ_CONTACTS) }
                     )
-                }
-                if (recentSms.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        "Latest SMS (${recentSms.first().address}): ${recentSms.first().body.take(70)}",
+                        text = "Contacts access is optional and requested only when you want name-to-number search. Raw phone numbers and Dialer/SMS composer always work without it.",
                         style = MaterialTheme.typography.labelSmall,
                         color = GhostSilver
                     )
+                } else {
+                    OutlinedTextField(
+                        value = contactQuery,
+                        onValueChange = { contactQuery = it },
+                        placeholder = { Text("Search contacts by name or number...", color = GhostSilver) },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        colors = ghostTextFieldColors()
+                    )
+                    if (contacts.isNotEmpty()) {
+                        contacts.take(4).forEach { c ->
+                            TextButton(onClick = { commTarget = c.phoneNumber }) {
+                                Text("${c.name} (${c.phoneNumber})", color = GhostOffWhite)
+                            }
+                        }
+                    }
                 }
             }
 

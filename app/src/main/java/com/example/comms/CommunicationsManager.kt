@@ -7,10 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.CalendarContract
-import android.provider.CallLog
 import android.provider.ContactsContract
-import android.provider.Telephony
-import android.telephony.SmsManager
 import androidx.core.content.ContextCompat
 import com.example.automation.ActionOutcome
 
@@ -18,19 +15,6 @@ data class ContactEntry(
     val id: String,
     val name: String,
     val phoneNumber: String
-)
-
-data class CallLogSummary(
-    val number: String,
-    val name: String,
-    val typeLabel: String,
-    val timestamp: Long
-)
-
-data class SmsSummary(
-    val address: String,
-    val body: String,
-    val timestamp: Long
 )
 
 data class CalendarEventSummary(
@@ -127,80 +111,8 @@ class CommunicationsManager(private val context: Context) {
         }
     }
 
-    fun getRecentCalls(missedOnly: Boolean = false): List<CallLogSummary> {
-        if (!hasPermission(Manifest.permission.READ_CALL_LOG)) return emptyList()
-        val list = mutableListOf<CallLogSummary>()
-        val selection = if (missedOnly) "${CallLog.Calls.TYPE} = ?" else null
-        val args = if (missedOnly) arrayOf(CallLog.Calls.MISSED_TYPE.toString()) else null
-        resolver.query(
-            CallLog.Calls.CONTENT_URI,
-            arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.CACHED_NAME, CallLog.Calls.TYPE, CallLog.Calls.DATE),
-            selection,
-            args,
-            "${CallLog.Calls.DATE} DESC"
-        )?.use { cursor ->
-            val numIdx = cursor.getColumnIndex(CallLog.Calls.NUMBER)
-            val nameIdx = cursor.getColumnIndex(CallLog.Calls.CACHED_NAME)
-            val typeIdx = cursor.getColumnIndex(CallLog.Calls.TYPE)
-            val dateIdx = cursor.getColumnIndex(CallLog.Calls.DATE)
-            while (cursor.moveToNext() && list.size < 20) {
-                val type = when (cursor.getInt(typeIdx)) {
-                    CallLog.Calls.INCOMING_TYPE -> "Incoming"
-                    CallLog.Calls.OUTGOING_TYPE -> "Outgoing"
-                    CallLog.Calls.MISSED_TYPE -> "Missed"
-                    else -> "Call"
-                }
-                list.add(
-                    CallLogSummary(
-                        number = cursor.getString(numIdx).orEmpty(),
-                        name = cursor.getString(nameIdx).orEmpty(),
-                        typeLabel = type,
-                        timestamp = cursor.getLong(dateIdx)
-                    )
-                )
-            }
-        }
-        return list
-    }
-
-    fun readRecentSms(): List<SmsSummary> {
-        if (!hasPermission(Manifest.permission.READ_SMS)) return emptyList()
-        val list = mutableListOf<SmsSummary>()
-        resolver.query(
-            Telephony.Sms.Inbox.CONTENT_URI,
-            arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE),
-            null,
-            null,
-            "${Telephony.Sms.DATE} DESC"
-        )?.use { cursor ->
-            val addrIdx = cursor.getColumnIndex(Telephony.Sms.ADDRESS)
-            val bodyIdx = cursor.getColumnIndex(Telephony.Sms.BODY)
-            val dateIdx = cursor.getColumnIndex(Telephony.Sms.DATE)
-            while (cursor.moveToNext() && list.size < 15) {
-                list.add(
-                    SmsSummary(
-                        address = cursor.getString(addrIdx).orEmpty(),
-                        body = cursor.getString(bodyIdx).orEmpty(),
-                        timestamp = cursor.getLong(dateIdx)
-                    )
-                )
-            }
-        }
-        return list
-    }
-
     fun sendSmsAfterConfirmation(target: String, message: String): ActionOutcome {
         val number = resolveNumber(target) ?: target
-        if (hasPermission(Manifest.permission.SEND_SMS) && message.isNotBlank()) {
-            return try {
-                @Suppress("DEPRECATION")
-                val smsMgr = SmsManager.getDefault()
-                smsMgr.sendTextMessage(number, null, message, null, null)
-                ActionOutcome(true, "SMS dispatched to $number.")
-            } catch (e: Exception) {
-                openSmsComposer(number, message)
-            }
-        }
         return openSmsComposer(number, message)
     }
 

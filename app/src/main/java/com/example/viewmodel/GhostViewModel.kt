@@ -8,10 +8,16 @@ import android.os.Build
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.ai.AiEngineMode
+import com.example.ai.GeminiApiConfigUiState
+import com.example.ai.GeminiDiagnosticResult
 import com.example.ai.GhostAiRepository
+import com.example.ai.GhostPersonaFormatter
+import com.example.ai.NaturalNameThrottler
 import com.example.automation.*
 import com.example.comms.*
 import com.example.data.local.*
+import com.example.data.preferences.GhostCustomNameVault
 import com.example.data.preferences.GhostPreferencesRepository
 import com.example.data.preferences.GhostSettings
 import com.example.data.preferences.LanguageMode
@@ -33,6 +39,8 @@ import com.example.vision.ScreenCaptureService
 import com.example.voice.GhostVoiceEngine
 import com.example.voice.GhostVoiceService
 import com.example.voice.MaleVoiceOption
+import com.example.voice.TtsBackendMode
+import com.example.voice.VoiceLoopState
 import com.example.workspaces.DocumentVaultEngine
 import com.example.workspaces.ImportedDocument
 import com.example.workspaces.MarketDataService
@@ -97,12 +105,15 @@ class GhostViewModel(
 
     val database = GhostDatabase.getInstance(appContext)
     val prefsRepo = GhostPreferencesRepository(appContext)
+    val customNameVault = GhostCustomNameVault(appContext)
     val cloudRepo = GhostCloudRepository(appContext)
     val aiRepo = GhostAiRepository(appContext)
-    val voiceEngine = GhostVoiceEngine(appContext)
+    val geminiApiConfig: StateFlow<GeminiApiConfigUiState> = aiRepo.keyStore.uiState
+    val voiceEngine = GhostVoiceEngine(appContext, aiRepo.keyStore)
     val phoneControl = PhoneControlEngine(appContext)
     val comms = CommunicationsManager(appContext)
     val macroEngine = MacroEngine(phoneControl, comms, voiceEngine, database)
+    private val nameThrottler = NaturalNameThrottler()
 
     val settings: StateFlow<GhostSettings> = prefsRepo.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), GhostSettings())
@@ -153,12 +164,17 @@ class GhostViewModel(
     // Live Service & Voice States
     val isListening: StateFlow<Boolean> = voiceEngine.isListening
     val isSpeaking: StateFlow<Boolean> = voiceEngine.isSpeaking
+    val voiceLoopState: StateFlow<VoiceLoopState> = voiceEngine.voiceLoopState
+    val isHandsFreeActive: StateFlow<Boolean> = voiceEngine.isHandsFreeActive
+    val isHandsFreePaused: StateFlow<Boolean> = voiceEngine.isHandsFreePaused
     val ttsReady: StateFlow<Boolean> = voiceEngine.ttsReady
     val voiceRms: StateFlow<Float> = voiceEngine.rmsDb
     val partialTranscript: StateFlow<String> = voiceEngine.partialTranscript
     val availableMaleVoices: StateFlow<List<MaleVoiceOption>> = voiceEngine.availableMaleVoices
     val hasVerifiedMaleVoice: StateFlow<Boolean> = voiceEngine.hasVerifiedMaleVoice
     val activeVoiceName: StateFlow<String> = voiceEngine.activeVoiceName
+    val ttsBackendMode: StateFlow<TtsBackendMode> = voiceEngine.ttsBackendMode
+    val ttsStatusDetail: StateFlow<String> = voiceEngine.ttsStatusDetail
     val voiceError: StateFlow<String?> = voiceEngine.voiceError
     val handsFreeServiceRunning: StateFlow<Boolean> = GhostVoiceService.isRunning
     val accessibilityConnected: StateFlow<Boolean> = GhostAccessibilityService.isConnected
@@ -260,28 +276,70 @@ class GhostViewModel(
     private val _geminiDiagBusy = MutableStateFlow(false)
     val geminiDiagBusy: StateFlow<Boolean> = _geminiDiagBusy.asStateFlow()
 
-    fun runGeminiDiagnosticTest() {
+    fun setAiEngineMode(mode: AiEngineMode) {
+        aiRepo.keyStore.setEngineMode(mode)
+        _statusBanner.value = "Switched AI backend to ${mode.label}."
+    }
+
+    fun setPersonalGeminiModel(modelId: String) {
+        aiRepo.keyStore.setPersonalModelId(modelId)
+    }
+
+    fun savePersonalGeminiApiKey(rawKey: String): Result<String> {
+        val result = aiRepo.keyStore.saveApiKey(rawKey, switchToPersonalMode = true)
+        result.onSuccess { masked ->
+            _statusBanner.value = "Saved encrypted Gemini API key ($masked)."
+            logDiagnostic("INFO", "GeminiAPI", "Encrypted Gemini API key saved ($masked).")
+        }
+        return result
+    }
+
+    fun removePersonalGeminiApiKey() {
+        aiRepo.keyStore.removeApiKey()
+        _geminiDiagState.value = null
+        _statusBanner.value = "Gemini API key removed. Switched to Firebase AI Logic."
+        logDiagnostic("INFO", "GeminiAPI", "Personal Gemini API key removed from Keystore.")
+    }
+
+    fun testGeminiApiConnection(candidateKeyOrNull: String? = null) {
         viewModelScope.launch {
             _geminiDiagBusy.value = true
-            val res = aiRepo.pingGemini(settings.value.aiModel)
+            aiRepo.keyStore.markTesting()
+            val cfg = geminiApiConfig.value
+            val res = if (!candidateKeyOrNull.isNullOrBlank() || cfg.engineMode == AiEngineMode.PERSONAL_API_KEY) {
+                aiRepo.testPersonalApiKey(candidateKeyOrNull, cfg.personalModelId)
+            } else {
+                aiRepo.pingGemini(settings.value.aiModel)
+            }
             _geminiDiagState.value = res
             logDiagnostic(
                 level = if (res.success) "INFO" else "ERROR",
-                component = "GeminiDiag",
+                component = "GeminiAPI",
                 message = "${res.modelUsed} (${res.latencyMs}ms): ${res.detail}"
             )
             _geminiDiagBusy.value = false
         }
     }
 
+    fun runGeminiDiagnosticTest() {
+        testGeminiApiConnection(null)
+    }
+
     private val companionHandler = object : CompanionCommandHandler {
         override fun onStartListeningFromCompanion() {
-            startVoiceListening()
+            startHandsFreeListening()
+        }
+
+        override fun onPauseListeningFromCompanion() {
+            pauseHandsFreeListening()
+        }
+
+        override fun onResumeListeningFromCompanion() {
+            resumeHandsFreeListening()
         }
 
         override fun onStopListeningFromCompanion() {
-            stopVoiceListening()
-            interruptVoiceSpeaking()
+            stopHandsFreeListening()
         }
 
         override fun onToggleMicMuteFromCompanion() {
@@ -297,36 +355,67 @@ class GhostViewModel(
             ensureDefaultSession()
             macroEngine.ensureBuiltInPresetsSeeded()
             refreshPermissions()
+            restoreCustomUserNameOnStartup()
             logDiagnostic("INFO", "Core", "GHOST AI Engine initialized for user ${userId.take(8)} on API ${Build.VERSION.SDK_INT}.")
         }
 
         viewModelScope.launch {
             settings.collectLatest { cfg ->
                 GhostCompanionBus.setMicMuted(appContext, cfg.micMuted)
+                GhostCompanionBus.setCustomUserName(appContext, cfg.userNickname)
                 voiceEngine.applyVoiceConfiguration(
                     languageMode = cfg.languageMode,
                     pitch = cfg.voicePitch,
                     rate = cfg.voiceRate,
-                    preferredVoiceName = cfg.preferredMaleVoiceName
+                    preferredVoiceName = cfg.preferredMaleVoiceName,
+                    geminiVoiceName = cfg.geminiSpeechVoiceName,
+                    enableNeuralVoice = cfg.neuralVoiceEnabled
                 )
             }
         }
 
         viewModelScope.launch {
             combine(
-                voiceEngine.isListening,
-                voiceEngine.isSpeaking,
+                voiceEngine.voiceLoopState,
                 _chatStreamState,
                 voiceEngine.voiceError
-            ) { listening, speaking, stream, err ->
+            ) { loopState, stream, err ->
+                val cfg = settings.value
                 when {
-                    !err.isNullOrBlank() -> Triple(CompanionOrbState.ERROR, "Voice error", err)
-                    listening -> Triple(CompanionOrbState.LISTENING, "Listening...", null)
-                    stream is AiStreamState.Loading || stream is AiStreamState.Streaming -> Triple(CompanionOrbState.THINKING, "Thinking...", null)
-                    stream is AiStreamState.Error -> Triple(CompanionOrbState.ERROR, "AI error", stream.message)
-                    speaking -> Triple(CompanionOrbState.SPEAKING, "Speaking...", null)
-                    settings.value.micMuted -> Triple(CompanionOrbState.IDLE, "Microphone muted", null)
-                    else -> Triple(CompanionOrbState.IDLE, "Ready • Tap orb for controls", null)
+                    !err.isNullOrBlank() && loopState == VoiceLoopState.ERROR ->
+                        Triple(CompanionOrbState.ERROR, "Voice error", err)
+                    loopState == VoiceLoopState.LISTENING ->
+                        Triple(
+                            CompanionOrbState.LISTENING,
+                            if (cfg.userNickname.isNotBlank()) {
+                                GhostPersonaFormatter.formatListeningAcknowledgement(cfg.userNickname, cfg.languageMode)
+                            } else if (voiceEngine.isHandsFreeActive.value) {
+                                "Hands-Free Listening..."
+                            } else {
+                                "Listening..."
+                            },
+                            null
+                        )
+                    loopState == VoiceLoopState.PAUSED ->
+                        Triple(
+                            CompanionOrbState.PAUSED,
+                            GhostPersonaFormatter.formatPausedMessage(cfg.userNickname, cfg.languageMode),
+                            null
+                        )
+                    stream is AiStreamState.Loading || stream is AiStreamState.Streaming || loopState == VoiceLoopState.PROCESSING ->
+                        Triple(CompanionOrbState.THINKING, "Processing...", null)
+                    stream is AiStreamState.Error ->
+                        Triple(CompanionOrbState.ERROR, "AI error", stream.message)
+                    loopState == VoiceLoopState.SPEAKING ->
+                        Triple(CompanionOrbState.SPEAKING, "Speaking...", null)
+                    cfg.micMuted ->
+                        Triple(CompanionOrbState.PAUSED, "Microphone muted", null)
+                    else ->
+                        Triple(
+                            CompanionOrbState.IDLE,
+                            if (cfg.userNickname.isNotBlank()) "Ready for ${cfg.userNickname} • Tap orb for controls" else "Ready • Tap orb for controls",
+                            null
+                        )
                 }
             }.collectLatest { (orbState, status, error) ->
                 GhostCompanionBus.updateState(orbState, status, error)
@@ -349,9 +438,65 @@ class GhostViewModel(
         startCloudListenersIfEnabled()
     }
 
+    private suspend fun restoreCustomUserNameOnStartup() {
+        val vaultName = customNameVault.loadCustomName(userId)
+        val currentSettingsName = prefsRepo.getSettingsOnce().userNickname
+        if (vaultName.isNotBlank() && vaultName != currentSettingsName) {
+            prefsRepo.updateSettings { it.copy(userNickname = vaultName) }
+            GhostCompanionBus.setCustomUserName(appContext, vaultName)
+        } else if (currentSettingsName.isNotBlank()) {
+            GhostCompanionBus.setCustomUserName(appContext, currentSettingsName)
+        }
+    }
+
+    fun saveCustomUserName(rawName: String): Result<String> {
+        val validationError = GhostCustomNameVault.validateCustomName(rawName)
+        if (validationError != null) {
+            return Result.failure(IllegalArgumentException(validationError))
+        }
+        val clean = customNameVault.saveCustomName(userId, rawName)
+        nameThrottler.reset()
+        GhostCompanionBus.setCustomUserName(appContext, clean)
+        viewModelScope.launch {
+            prefsRepo.updateSettings { it.copy(userNickname = clean) }
+            if (settings.value.cloudSyncEnabled && Firebase.auth.currentUser?.uid == userId) {
+                cloudRepo.syncCustomUserName(clean)
+            }
+            logDiagnostic("INFO", "Personalization", "Custom user name saved locally and synced.")
+        }
+        _statusBanner.value = "Saved! Ghost AI will call you $clean."
+        return Result.success(clean)
+    }
+
+    fun resetCustomUserName() {
+        customNameVault.resetCustomName(userId)
+        nameThrottler.reset()
+        GhostCompanionBus.setCustomUserName(appContext, "")
+        viewModelScope.launch {
+            prefsRepo.updateSettings { it.copy(userNickname = "") }
+            if (settings.value.cloudSyncEnabled && Firebase.auth.currentUser?.uid == userId) {
+                cloudRepo.clearCustomUserName()
+            }
+            logDiagnostic("INFO", "Personalization", "Custom user name reset to default.")
+        }
+        _statusBanner.value = "Custom name reset to default."
+    }
+
     private fun startCloudListenersIfEnabled() {
         val currentUid = Firebase.auth.currentUser?.uid
         if (currentUid.isNullOrBlank() || currentUid != userId) return
+
+        viewModelScope.launch {
+            if (settings.value.cloudSyncEnabled) {
+                cloudRepo.fetchCustomUserName().onSuccess { cloudName ->
+                    if (cloudName.isNotBlank()) {
+                        customNameVault.saveCustomName(userId, cloudName)
+                        prefsRepo.updateSettings { it.copy(userNickname = cloudName) }
+                        GhostCompanionBus.setCustomUserName(appContext, cloudName)
+                    }
+                }
+            }
+        }
 
         viewModelScope.launch {
             cloudRepo.observeMemories()
@@ -363,17 +508,28 @@ class GhostViewModel(
                 }
                 .collect { remote ->
                     remote.forEach { item ->
-                        database.memoryDao().upsert(
-                            MemoryFactEntity(
-                                id = item.id,
-                                category = item.category,
-                                title = item.title,
-                                content = item.content,
-                                tagsCsv = item.tags.joinToString(", "),
-                                createdAt = item.createdAt?.toDate()?.time ?: System.currentTimeMillis(),
-                                updatedAt = item.updatedAt?.toDate()?.time ?: System.currentTimeMillis()
+                        if (item.id == GhostCloudRepository.CUSTOM_USER_NAME_DOC_ID) {
+                            val syncedName = GhostCustomNameVault.sanitizeCustomName(item.content)
+                            if (syncedName.isNotBlank()) {
+                                customNameVault.saveCustomName(userId, syncedName)
+                                if (prefsRepo.getSettingsOnce().userNickname != syncedName) {
+                                    prefsRepo.updateSettings { it.copy(userNickname = syncedName) }
+                                }
+                                GhostCompanionBus.setCustomUserName(appContext, syncedName)
+                            }
+                        } else {
+                            database.memoryDao().upsert(
+                                MemoryFactEntity(
+                                    id = item.id,
+                                    category = item.category,
+                                    title = item.title,
+                                    content = item.content,
+                                    tagsCsv = item.tags.joinToString(", "),
+                                    createdAt = item.createdAt?.toDate()?.time ?: System.currentTimeMillis(),
+                                    updatedAt = item.updatedAt?.toDate()?.time ?: System.currentTimeMillis()
+                                )
                             )
-                        )
+                        }
                     }
                 }
         }
@@ -483,21 +639,54 @@ class GhostViewModel(
                 if (handled) return@launch
             }
 
+            val cfg = settings.value
+            val normalizedPing = text.lowercase().replace(Regex("[^a-z0-9 ]"), "").trim()
+            val pureWakeOrGreeting = normalizedPing in setOf(
+                "hey ghost",
+                "hi ghost",
+                "hello ghost",
+                "ghost",
+                "ghost ai",
+                "sun rahe ho",
+                "are you listening",
+                "assalam o alaikum",
+                "assalamualaikum"
+            )
+            if (pureWakeOrGreeting) {
+                val quickReply = GhostPersonaFormatter.formatListeningAcknowledgement(cfg.userNickname, cfg.languageMode)
+                nameThrottler.recordExternalNamedReply()
+                database.chatDao().insertMessage(ChatMessageEntity(sessionId = sid, role = "model", content = quickReply))
+                GhostCompanionBus.updateReply(quickReply)
+                updateSessionPreview(sid, quickReply)
+                _chatStreamState.value = AiStreamState.Idle
+                if (speakReply) voiceEngine.speak(quickReply)
+                else voiceEngine.notifyHandsFreeCycleCompleteWithoutSpeech()
+                return@launch
+            }
+
             // Route to Gemini AI Logic with streaming + split-timeout failover
             _chatStreamState.value = AiStreamState.Loading
-            val cfg = settings.value
             val history = database.chatDao().getMessagesOnce(sid)
             val mems = database.memoryDao().getAllOnce()
 
             if (!isOnline.value) {
-                val offlineMsg = "GHOST AI is currently offline. Local phone controls, Accessibility actions, Notes, Tasks, Memory search, and Encrypted Backup remain active; Gemini cloud reasoning requires an internet connection."
+                val baseOffline = "GHOST AI is currently offline. Local phone controls, Accessibility actions, Notes, Tasks, Memory search, and Encrypted Backup remain active; Gemini cloud reasoning requires an internet connection."
+                val offlineMsg = GhostPersonaFormatter.personalizeCommandOutcome(
+                    baseOffline,
+                    cfg.userNickname,
+                    cfg.languageMode,
+                    nameThrottler.shouldIncludeName(cfg.userNickname)
+                )
                 database.chatDao().insertMessage(ChatMessageEntity(sessionId = sid, role = "model", content = offlineMsg))
+                GhostCompanionBus.updateReply(offlineMsg)
                 _chatStreamState.value = AiStreamState.Idle
                 if (speakReply) voiceEngine.speak(offlineMsg)
+                else voiceEngine.notifyHandsFreeCycleCompleteWithoutSpeech()
                 return@launch
             }
 
             try {
+                voiceEngine.markProcessing()
                 var finalReply = ""
                 aiRepo.streamChatReply(
                     modelName = cfg.aiModel,
@@ -510,13 +699,20 @@ class GhostViewModel(
                     _chatStreamState.value = AiStreamState.Streaming(accumulated)
                 }
 
+                if (cfg.userNickname.isNotBlank() && finalReply.contains(cfg.userNickname, ignoreCase = true)) {
+                    nameThrottler.recordExternalNamedReply()
+                }
                 database.chatDao().insertMessage(
                     ChatMessageEntity(sessionId = sid, role = "model", content = finalReply)
                 )
                 GhostCompanionBus.updateReply(finalReply)
                 updateSessionPreview(sid, finalReply)
                 _chatStreamState.value = AiStreamState.Idle
-                if (speakReply) voiceEngine.speak(finalReply)
+                if (speakReply && finalReply.isNotBlank()) {
+                    voiceEngine.speak(finalReply)
+                } else {
+                    voiceEngine.notifyHandsFreeCycleCompleteWithoutSpeech()
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -531,6 +727,7 @@ class GhostViewModel(
                         content = "AI Error: $msg"
                     )
                 )
+                voiceEngine.notifyHandsFreeCycleCompleteWithoutSpeech()
             }
         }
     }
@@ -653,13 +850,22 @@ class GhostViewModel(
             CommandIntent.GeneralAiQuery -> return false
         }
 
-        GhostCompanionBus.updateReply(outcomeText)
+        val rawOutcome = outcomeText
+        val cfg = settings.value
+        val personalizedOutcome = GhostPersonaFormatter.personalizeCommandOutcome(
+            outcome = rawOutcome,
+            customName = cfg.userNickname,
+            languageMode = cfg.languageMode,
+            includeNameNow = nameThrottler.shouldIncludeName(cfg.userNickname)
+        )
+
+        GhostCompanionBus.updateReply(personalizedOutcome)
 
         database.macroDao().insertLog(
             AutomationLogEntity(
                 source = "COMMAND",
-                summary = outcomeText.take(220),
-                status = if (outcomeText.contains("not enabled", true) || outcomeText.contains("panel", true)) "RESTRICTED" else "SUCCESS"
+                summary = personalizedOutcome.take(220),
+                status = if (rawOutcome.contains("not enabled", true) || rawOutcome.contains("panel", true)) "RESTRICTED" else "SUCCESS"
             )
         )
 
@@ -668,14 +874,15 @@ class GhostViewModel(
                 ChatMessageEntity(
                     sessionId = sessionId,
                     role = "model",
-                    content = outcomeText,
+                    content = personalizedOutcome,
                     actionSummary = "Command Router"
                 )
             )
-            updateSessionPreview(sessionId, outcomeText)
+            updateSessionPreview(sessionId, personalizedOutcome)
         }
-        _statusBanner.value = outcomeText
-        if (speakReply) voiceEngine.speak(outcomeText)
+        _statusBanner.value = personalizedOutcome
+        if (speakReply) voiceEngine.speak(personalizedOutcome)
+        else voiceEngine.notifyHandsFreeCycleCompleteWithoutSpeech()
         return true
     }
 
@@ -725,18 +932,25 @@ class GhostViewModel(
 
     // Voice Controls
     fun startVoiceListening() {
+        startHandsFreeListening()
+    }
+
+    fun startHandsFreeListening() {
         if (settings.value.micMuted || GhostCompanionBus.isMicMuted.value) {
             val msg = "Microphone is muted in Floating Companion / Voice controls."
             _statusBanner.value = msg
-            GhostCompanionBus.updateState(CompanionOrbState.ERROR, "Microphone muted", msg)
+            GhostCompanionBus.updateState(CompanionOrbState.PAUSED, "Microphone muted", msg)
             return
         }
-        voiceEngine.startListening(
-            languageMode = settings.value.languageMode,
-            onFinalResult = { spoken ->
-                val cleaned = stripWakeWord(spoken, settings.value.wakeWord)
-                GhostCompanionBus.updateTranscript(cleaned)
-                sendUserMessage(cleaned, speakReply = true)
+        val cfg = settings.value
+        GhostVoiceService.start(appContext, cfg.wakeWord, keepAliveOnly = true)
+        voiceEngine.startHandsFreeLoop(
+            languageMode = cfg.languageMode,
+            requireWakeWord = cfg.wakeWordRequiredInHandsFree,
+            wakeWord = cfg.wakeWord,
+            onCommandRecognized = { command ->
+                GhostCompanionBus.updateTranscript(command)
+                sendUserMessage(command, speakReply = true)
             },
             onError = { err ->
                 _statusBanner.value = err
@@ -745,16 +959,36 @@ class GhostViewModel(
         )
     }
 
-    private fun stripWakeWord(input: String, wakeWord: String): String {
-        val trimmed = input.trim()
-        val ww = wakeWord.trim()
-        if (ww.isNotBlank() && trimmed.startsWith(ww, ignoreCase = true)) {
-            return trimmed.drop(ww.length).trim(' ', ',', ':').ifBlank { trimmed }
-        }
-        return trimmed
+    fun pauseHandsFreeListening() {
+        voiceEngine.pauseHandsFree()
     }
 
-    fun stopVoiceListening() = voiceEngine.stopListening()
+    fun resumeHandsFreeListening() {
+        if (settings.value.micMuted || GhostCompanionBus.isMicMuted.value) {
+            _statusBanner.value = "Unmute microphone before resuming voice listening."
+            return
+        }
+        val cfg = settings.value
+        GhostVoiceService.start(appContext, cfg.wakeWord, keepAliveOnly = true)
+        if (voiceEngine.isHandsFreeActive.value) {
+            voiceEngine.resumeHandsFree(
+                languageMode = cfg.languageMode,
+                requireWakeWord = cfg.wakeWordRequiredInHandsFree,
+                wakeWord = cfg.wakeWord
+            )
+        } else {
+            startHandsFreeListening()
+        }
+    }
+
+    fun stopHandsFreeListening() {
+        voiceEngine.stopHandsFreeLoop()
+        if (handsFreeServiceRunning.value) {
+            GhostVoiceService.stop(appContext)
+        }
+    }
+
+    fun stopVoiceListening() = stopHandsFreeListening()
     fun interruptVoiceSpeaking() = voiceEngine.interruptSpeaking()
 
     fun toggleMicMute() {
@@ -763,7 +997,7 @@ class GhostViewModel(
             prefsRepo.updateSettings { it.copy(micMuted = next) }
             GhostCompanionBus.setMicMuted(appContext, next)
             if (next) {
-                voiceEngine.stopListening()
+                voiceEngine.pauseHandsFree()
             }
             _statusBanner.value = if (next) "Microphone muted." else "Microphone unmuted."
         }
@@ -773,7 +1007,7 @@ class GhostViewModel(
         viewModelScope.launch {
             prefsRepo.updateSettings { it.copy(screenOffListeningEnabled = enable) }
             if (enable && !handsFreeServiceRunning.value) {
-                GhostVoiceService.start(appContext, settings.value.wakeWord)
+                GhostVoiceService.start(appContext, settings.value.wakeWord, keepAliveOnly = true)
             }
             refreshBackgroundStatus()
         }
@@ -783,9 +1017,9 @@ class GhostViewModel(
         viewModelScope.launch {
             prefsRepo.updateSettings { it.copy(handsFreeListeningEnabled = enable) }
             if (enable) {
-                GhostVoiceService.start(appContext, settings.value.wakeWord)
+                startHandsFreeListening()
             } else {
-                GhostVoiceService.stop(appContext)
+                stopHandsFreeListening()
             }
             refreshBackgroundStatus()
         }
@@ -793,9 +1027,9 @@ class GhostViewModel(
 
     fun restartVoiceService() {
         viewModelScope.launch {
-            GhostVoiceService.stop(appContext)
+            stopHandsFreeListening()
             prefsRepo.updateSettings { it.copy(handsFreeListeningEnabled = true) }
-            GhostVoiceService.start(appContext, settings.value.wakeWord)
+            startHandsFreeListening()
             _statusBanner.value = "Restarted GHOST Hands-Free Voice Service."
             refreshBackgroundStatus()
         }
@@ -1375,6 +1609,9 @@ class GhostViewModel(
             database.macroDao().clearLogs()
             database.workspaceDao().clearDiagnostics()
             prefsRepo.resetDefaults()
+            customNameVault.resetCustomName(userId)
+            nameThrottler.reset()
+            GhostCompanionBus.setCustomUserName(appContext, "")
             ensureDefaultSession()
             _statusBanner.value = "All local assistant data and preferences cleared."
         }

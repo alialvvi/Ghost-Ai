@@ -7,9 +7,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
@@ -26,11 +28,15 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ai.GhostPersonaFormatter
 import com.example.data.preferences.LanguageMode
 import com.example.ui.components.*
 import com.example.ui.theme.*
 import com.example.viewmodel.AiStreamState
 import com.example.viewmodel.GhostViewModel
+import com.example.voice.GEMINI_MALE_VOICES
+import com.example.voice.TtsBackendMode
+import com.example.voice.VoiceLoopState
 import kotlin.math.sin
 
 @Composable
@@ -43,12 +49,17 @@ fun VoiceAssistantScreen(
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
     val isListening by viewModel.isListening.collectAsStateWithLifecycle()
     val isSpeaking by viewModel.isSpeaking.collectAsStateWithLifecycle()
+    val voiceLoopState by viewModel.voiceLoopState.collectAsStateWithLifecycle()
+    val isHandsFreeActive by viewModel.isHandsFreeActive.collectAsStateWithLifecycle()
+    val isHandsFreePaused by viewModel.isHandsFreePaused.collectAsStateWithLifecycle()
     val streamState by viewModel.chatStreamState.collectAsStateWithLifecycle()
     val rms by viewModel.voiceRms.collectAsStateWithLifecycle()
     val transcript by viewModel.partialTranscript.collectAsStateWithLifecycle()
     val maleVoices by viewModel.availableMaleVoices.collectAsStateWithLifecycle()
     val hasVerifiedMaleVoice by viewModel.hasVerifiedMaleVoice.collectAsStateWithLifecycle()
     val activeVoice by viewModel.activeVoiceName.collectAsStateWithLifecycle()
+    val ttsBackendMode by viewModel.ttsBackendMode.collectAsStateWithLifecycle()
+    val ttsStatusDetail by viewModel.ttsStatusDetail.collectAsStateWithLifecycle()
     val handsFreeRunning by viewModel.handsFreeServiceRunning.collectAsStateWithLifecycle()
     val voiceError by viewModel.voiceError.collectAsStateWithLifecycle()
 
@@ -59,16 +70,29 @@ fun VoiceAssistantScreen(
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) viewModel.startVoiceListening()
+        if (granted) viewModel.startHandsFreeListening()
     }
 
-    val voiceOrbState = remember(isOnline, isListening, isSpeaking, streamState) {
+    val voiceOrbState = remember(isOnline, voiceLoopState, streamState) {
         when {
-            isListening -> GhostAssistantState.LISTENING
-            streamState is AiStreamState.Loading || streamState is AiStreamState.Streaming -> GhostAssistantState.THINKING
-            isSpeaking -> GhostAssistantState.SPEAKING
-            isOnline -> GhostAssistantState.ONLINE
-            else -> GhostAssistantState.OFFLINE
+            voiceLoopState == VoiceLoopState.LISTENING -> GhostAssistantState.LISTENING
+            voiceLoopState == VoiceLoopState.PROCESSING ||
+                streamState is AiStreamState.Loading ||
+                streamState is AiStreamState.Streaming -> GhostAssistantState.THINKING
+            voiceLoopState == VoiceLoopState.SPEAKING -> GhostAssistantState.SPEAKING
+            !isOnline -> GhostAssistantState.OFFLINE
+            else -> GhostAssistantState.ONLINE
+        }
+    }
+
+    val stateChipLabel = remember(voiceLoopState, isHandsFreeActive, isHandsFreePaused) {
+        when {
+            voiceLoopState == VoiceLoopState.LISTENING -> if (isHandsFreeActive) "HANDS-FREE LISTENING" else "LISTENING"
+            voiceLoopState == VoiceLoopState.PAUSED || isHandsFreePaused -> "PAUSED"
+            voiceLoopState == VoiceLoopState.PROCESSING -> "PROCESSING"
+            voiceLoopState == VoiceLoopState.SPEAKING -> "SPEAKING"
+            voiceLoopState == VoiceLoopState.ERROR -> "VOICE ERROR"
+            else -> if (isHandsFreeActive) "HANDS-FREE READY" else "READY"
         }
     }
 
@@ -80,7 +104,7 @@ fun VoiceAssistantScreen(
             title = { Text("Microphone Permission", color = GhostWhite) },
             text = {
                 Text(
-                    "GHOST Voice activates your microphone only when you press Talk to GHOST or enable the transparent Hands-Free foreground service.",
+                    "GHOST Voice activates your microphone only when you start listening or run the transparent Hands-Free foreground service (never in silent stealth mode).",
                     color = GhostSilver
                 )
             },
@@ -108,7 +132,7 @@ fun VoiceAssistantScreen(
     ) {
         GhostTopBar(
             title = "Ghost Voice",
-            subtitle = "Male-Only Deep Neural Personality",
+            subtitle = "Hands-Free Loop & Natural Male Voice",
             onBack = onBack,
             actions = {
                 StatusBadge(
@@ -132,10 +156,13 @@ fun VoiceAssistantScreen(
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     StatusBadge(
-                        label = voiceOrbState.label.uppercase(),
-                        active = voiceOrbState != GhostAssistantState.OFFLINE,
-                        activeColor = if (voiceOrbState == GhostAssistantState.ONLINE) GhostSuccess else GhostCrimsonBright,
-                        inactiveColor = GhostWarning
+                        label = stateChipLabel,
+                        active = voiceLoopState != VoiceLoopState.ERROR && voiceLoopState != VoiceLoopState.PAUSED && isOnline,
+                        activeColor = when (voiceLoopState) {
+                            VoiceLoopState.LISTENING, VoiceLoopState.SPEAKING, VoiceLoopState.PROCESSING -> GhostCrimsonBright
+                            else -> GhostSuccess
+                        },
+                        inactiveColor = if (voiceLoopState == VoiceLoopState.PAUSED) GhostWarning else GhostCrimsonBright
                     )
 
                     Spacer(modifier = Modifier.height(10.dp))
@@ -143,12 +170,15 @@ fun VoiceAssistantScreen(
                     GhostVoiceOrb(
                         state = voiceOrbState,
                         rms = rms,
-                        size = 180.dp,
+                        size = 176.dp,
                         onClick = {
-                            if (isListening) viewModel.stopVoiceListening()
-                            else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                                viewModel.startVoiceListening()
-                            } else showMicExplanation = true
+                            val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                            when {
+                                !hasMic -> showMicExplanation = true
+                                isHandsFreePaused -> viewModel.resumeHandsFreeListening()
+                                isHandsFreeActive -> viewModel.pauseHandsFreeListening()
+                                else -> viewModel.startHandsFreeListening()
+                            }
                         }
                     )
 
@@ -157,19 +187,21 @@ fun VoiceAssistantScreen(
                     Canvas(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(56.dp)
+                            .height(52.dp)
                     ) {
                         val barCount = 30
                         val gap = 5.dp.toPx()
                         val barWidth = (size.width - gap * (barCount - 1)) / barCount
                         val level = when {
-                            isListening -> rms.coerceAtLeast(0.22f)
-                            isSpeaking -> 0.58f
-                            else -> 0.10f
+                            isListening -> rms.coerceAtLeast(0.24f)
+                            isSpeaking -> rms.coerceAtLeast(0.55f)
+                            voiceLoopState == VoiceLoopState.PROCESSING -> 0.35f
+                            isHandsFreePaused -> 0.06f
+                            else -> 0.12f
                         }
                         for (i in 0 until barCount) {
                             val wave = kotlin.math.abs(sin((i * 0.45f) + level * 6f))
-                            val barH = (size.height * (0.16f + 0.84f * level * wave)).coerceIn(6f, size.height)
+                            val barH = (size.height * (0.14f + 0.86f * level * wave)).coerceIn(6f, size.height)
                             val x = i * (barWidth + gap)
                             val y = (size.height - barH) / 2f
                             drawRoundRect(
@@ -192,38 +224,74 @@ fun VoiceAssistantScreen(
                         Spacer(modifier = Modifier.height(8.dp))
                     }
 
+                    if (transcript.isBlank() && settings.userNickname.isNotBlank() && isListening) {
+                        Text(
+                            text = GhostPersonaFormatter.formatListeningAcknowledgement(
+                                customName = settings.userNickname,
+                                languageMode = settings.languageMode
+                            ),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = GhostOffWhite
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                    }
+
                     if (voiceError != null) {
                         GhostErrorBanner(message = voiceError!!)
                         Spacer(modifier = Modifier.height(8.dp))
                     }
 
+                    // Primary Continuous Hands-Free Action Button
                     IconButton(
                         onClick = {
-                            if (isListening) {
-                                viewModel.stopVoiceListening()
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.RECORD_AUDIO
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (!granted) {
+                                showMicExplanation = true
+                            } else if (isHandsFreeActive && !isHandsFreePaused) {
+                                viewModel.pauseHandsFreeListening()
+                            } else if (isHandsFreePaused) {
+                                viewModel.resumeHandsFreeListening()
                             } else {
-                                val granted = ContextCompat.checkSelfPermission(
-                                    context,
-                                    Manifest.permission.RECORD_AUDIO
-                                ) == PackageManager.PERMISSION_GRANTED
-                                if (granted) viewModel.startVoiceListening()
-                                else showMicExplanation = true
+                                viewModel.startHandsFreeListening()
                             }
                         },
                         modifier = Modifier
                             .size(68.dp)
                             .testTag("voice_mic_button")
                             .clip(CircleShape)
-                            .background(if (isListening) GhostWhite else GhostCrimson)
+                            .background(
+                                when {
+                                    isListening -> GhostWhite
+                                    isHandsFreePaused -> GhostWarning
+                                    else -> GhostCrimson
+                                }
+                            )
                             .border(2.dp, GhostCrimsonBright, CircleShape)
                     ) {
                         Icon(
-                            imageVector = if (isListening) Icons.Outlined.Stop else Icons.Outlined.Mic,
-                            contentDescription = "Toggle Ghost Listening",
-                            tint = if (isListening) GhostPureBlack else GhostWhite,
+                            imageVector = when {
+                                isHandsFreeActive && !isHandsFreePaused -> Icons.Outlined.Pause
+                                isHandsFreePaused -> Icons.Outlined.PlayArrow
+                                else -> Icons.Outlined.Mic
+                            },
+                            contentDescription = "Start, Pause or Resume Hands-Free Voice",
+                            tint = if (isListening || isHandsFreePaused) GhostPureBlack else GhostWhite,
                             modifier = Modifier.size(30.dp)
                         )
                     }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = when {
+                            isHandsFreePaused -> "Paused • Tap to resume continuous listening"
+                            isHandsFreeActive -> "Hands-free continuous listening active • Speak anytime"
+                            else -> "Tap mic once for hands-free continuous conversation"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = GhostSilver
+                    )
 
                     Spacer(modifier = Modifier.height(12.dp))
 
@@ -233,6 +301,17 @@ fun VoiceAssistantScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         GhostOutlinedButton(
+                            text = if (isHandsFreePaused) "Resume" else "Pause",
+                            icon = if (isHandsFreePaused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
+                            enabled = isHandsFreeActive || isHandsFreePaused,
+                            modifier = Modifier.weight(1f).testTag("voice_pause_resume_button"),
+                            onClick = {
+                                if (isHandsFreePaused) viewModel.resumeHandsFreeListening()
+                                else viewModel.pauseHandsFreeListening()
+                            }
+                        )
+
+                        GhostOutlinedButton(
                             text = if (settings.micMuted) "Unmute" else "Mute",
                             icon = if (settings.micMuted) Icons.Outlined.MicOff else Icons.Outlined.MicNone,
                             modifier = Modifier.weight(1f).testTag("voice_mute_button"),
@@ -241,69 +320,91 @@ fun VoiceAssistantScreen(
 
                         GhostOutlinedButton(
                             text = "Stop",
-                            icon = Icons.Outlined.VolumeOff,
-                            enabled = isSpeaking,
-                            modifier = Modifier.weight(1f),
-                            onClick = { viewModel.interruptVoiceSpeaking() }
-                        )
-
-                        GhostOutlinedButton(
-                            text = "Test",
-                            icon = Icons.Outlined.RecordVoiceOver,
-                            modifier = Modifier.weight(1f),
-                            onClick = {
-                                viewModel.voiceEngine.speak(
-                                    when (settings.languageMode) {
-                                        LanguageMode.URDU -> "Assalam-o-Alaikum. Main Ghost AI hoon, aap ka personal assistant."
-                                        LanguageMode.ROMAN_URDU -> "Ghost AI online hai. Batayein main aap ki kya madad kar sakta hoon."
-                                        LanguageMode.ENGLISH -> "Ghost AI online. Deep male voice calibration nominal. Ready for your command."
-                                    }
-                                )
-                            }
+                            icon = Icons.Outlined.StopCircle,
+                            enabled = isHandsFreeActive || isSpeaking || isListening,
+                            modifier = Modifier.weight(1f).testTag("voice_stop_button"),
+                            onClick = { viewModel.stopHandsFreeListening() }
                         )
                     }
                 }
             }
 
-            // Language & Male Voice Profile
-            GhostCard {
-                Text("Male Voice Calibration", style = MaterialTheme.typography.titleMedium, color = GhostWhite)
+            // Natural Male Voice Selection & Honest TTS Disclosure
+            GhostCard(accentBorder = ttsBackendMode == TtsBackendMode.GEMINI_NEURAL) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Natural Male Voice Engine", style = MaterialTheme.typography.titleMedium, color = GhostWhite)
+                    StatusBadge(
+                        label = if (ttsBackendMode.isNeural) "NEURAL" else "FALLBACK",
+                        active = ttsBackendMode.isNeural,
+                        activeColor = GhostSuccess,
+                        inactiveColor = GhostWarning
+                    )
+                }
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "Active profile: $activeVoice (Female voices strictly excluded)",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = GhostSilver
+                    text = "Active Voice: $activeVoice (Female voices excluded)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = GhostOffWhite
                 )
-                if (!hasVerifiedMaleVoice) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    GhostCard(accentBorder = false) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = ttsStatusDetail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (ttsBackendMode.isNeural) GhostSuccess else GhostWarning
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text("Gemini Neural Male TTS", style = MaterialTheme.typography.bodyLarge, color = GhostWhite)
                         Text(
-                            text = "Device TTS Limitation: No explicitly tagged male voice pack detected in the current Android TTS engine. Using deep male pitch calibration (0.55–0.90) with female voices filtered out.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = GhostWarning
+                            "Expressive natural voice (English, Urdu & Roman Urdu). Falls back to prosody-paced Android TTS offline.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = GhostSilver
                         )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        GhostOutlinedButton(
-                            text = "Open Android TTS Settings",
-                            icon = Icons.Outlined.RecordVoiceOver,
-                            modifier = Modifier.fillMaxWidth(),
-                            onClick = {
-                                val intent = android.content.Intent("com.android.settings.TTS_SETTINGS")
-                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                                runCatching { context.startActivity(intent) }
-                                    .onFailure {
-                                        context.startActivity(
-                                            android.content.Intent(android.provider.Settings.ACTION_SETTINGS)
-                                                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        )
-                                    }
+                    }
+                    Switch(
+                        checked = settings.neuralVoiceEnabled,
+                        onCheckedChange = { en -> viewModel.updateSettings { it.copy(neuralVoiceEnabled = en) } },
+                        colors = SwitchDefaults.colors(checkedThumbColor = GhostWhite, checkedTrackColor = GhostCrimson)
+                    )
+                }
+
+                if (settings.neuralVoiceEnabled) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text("Neural Male Voice Profile", style = MaterialTheme.typography.labelLarge, color = GhostWhite)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    GEMINI_MALE_VOICES.forEach { spec ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { viewModel.updateSettings { it.copy(geminiSpeechVoiceName = spec.id) } }
+                                .padding(vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = settings.geminiSpeechVoiceName == spec.id,
+                                onClick = { viewModel.updateSettings { it.copy(geminiSpeechVoiceName = spec.id) } },
+                                colors = RadioButtonDefaults.colors(selectedColor = GhostCrimsonBright)
+                            )
+                            Column {
+                                Text(spec.label, style = MaterialTheme.typography.bodyMedium, color = GhostWhite)
+                                Text(spec.description, style = MaterialTheme.typography.labelSmall, color = GhostSilver)
                             }
-                        )
+                        }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(12.dp))
-                Text("Language Mode", style = MaterialTheme.typography.labelLarge, color = GhostWhite)
+                Spacer(modifier = Modifier.height(10.dp))
+                Text("Language & Prosody Test", style = MaterialTheme.typography.labelLarge, color = GhostWhite)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     LanguageMode.entries.forEach { mode ->
                         FilterChip(
@@ -320,9 +421,42 @@ fun VoiceAssistantScreen(
                     }
                 }
 
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GhostOutlinedButton(
+                        text = "Test Active Voice",
+                        icon = Icons.Outlined.RecordVoiceOver,
+                        modifier = Modifier.weight(1f).testTag("voice_test_button"),
+                        onClick = {
+                            viewModel.voiceEngine.speak(
+                                GhostPersonaFormatter.formatVoiceTestSample(
+                                    customName = settings.userNickname,
+                                    languageMode = settings.languageMode
+                                )
+                            )
+                        }
+                    )
+                    GhostOutlinedButton(
+                        text = "Silence",
+                        icon = Icons.Outlined.VolumeOff,
+                        enabled = isSpeaking,
+                        modifier = Modifier.weight(0.6f),
+                        onClick = { viewModel.interruptVoiceSpeaking() }
+                    )
+                }
+
+                if (!hasVerifiedMaleVoice) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Offline TTS Note: Your device TTS engine does not expose a tagged male pack; GHOST applies deep male pitch calibration and clause pauses offline.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = GhostWarning
+                    )
+                }
+
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(
-                    "Deep Male Pitch: ${"%.2f".format(settings.voicePitch)} (0.55 – 0.90)",
+                    "Deep Male Pitch (Offline Fallback): ${"%.2f".format(settings.voicePitch)} (0.55 – 0.90)",
                     style = MaterialTheme.typography.labelMedium,
                     color = GhostWhite
                 )
@@ -347,11 +481,14 @@ fun VoiceAssistantScreen(
 
                 if (maleVoices.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(6.dp))
-                    Text("Device Male Voices", style = MaterialTheme.typography.labelLarge, color = GhostWhite)
-                    Spacer(modifier = Modifier.height(6.dp))
-                    maleVoices.take(5).forEach { opt ->
+                    Text("Device Male Voices (Offline Engine)", style = MaterialTheme.typography.labelLarge, color = GhostWhite)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    maleVoices.take(4).forEach { opt ->
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { viewModel.updateSettings { it.copy(preferredMaleVoiceName = opt.name) } }
+                                .padding(vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             RadioButton(
@@ -370,7 +507,7 @@ fun VoiceAssistantScreen(
                 Text("Hands-Free & Wake Word Service", style = MaterialTheme.typography.titleMedium, color = GhostWhite)
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    "Always-on readiness displays a persistent Android foreground notification with quick Listen and Stop controls.",
+                    "Runs continuously with an explicit Android foreground notification (Pause, Resume & Stop) while active.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = GhostSilver
                 )
@@ -398,12 +535,12 @@ fun VoiceAssistantScreen(
                     value = wakeWordDraft,
                     onValueChange = { wakeWordDraft = it },
                     label = { Text("Wake Word Phrase") },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().testTag("voice_wake_word_input"),
                     singleLine = true,
                     colors = ghostTextFieldColors(),
                     trailingIcon = {
                         TextButton(onClick = {
-                            viewModel.updateSettings { it.copy(wakeWord = wakeWordDraft) }
+                            viewModel.updateSettings { it.copy(wakeWord = wakeWordDraft.ifBlank { "Hey Ghost" }.trim()) }
                         }) {
                             Text("Save", color = GhostCrimsonBright)
                         }
@@ -411,6 +548,30 @@ fun VoiceAssistantScreen(
                 )
 
                 Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text("Require Wake Word in Hands-Free", style = MaterialTheme.typography.bodyLarge, color = GhostWhite)
+                        Text(
+                            if (settings.wakeWordRequiredInHandsFree) "Only commands starting with \"${settings.wakeWord}\" trigger actions" else "All spoken phrases in hands-free mode respond automatically",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = GhostSilver
+                        )
+                    }
+                    Switch(
+                        checked = settings.wakeWordRequiredInHandsFree,
+                        onCheckedChange = { req ->
+                            viewModel.updateSettings { it.copy(wakeWordRequiredInHandsFree = req) }
+                        },
+                        colors = SwitchDefaults.colors(checkedThumbColor = GhostWhite, checkedTrackColor = GhostCrimson)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),

@@ -18,6 +18,7 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.drawable.GradientDrawable
@@ -33,7 +34,9 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -62,11 +65,16 @@ class GhostOverlayService : Service() {
     private var orbParams: WindowManager.LayoutParams? = null
     private var panelView: View? = null
     private var panelParams: WindowManager.LayoutParams? = null
+    private var snapAnimator: ValueAnimator? = null
 
+    private var panelOrbView: FloatingOrbCanvasView? = null
+    private var panelWaveView: CompanionWaveformView? = null
+    private var subTitleText: TextView? = null
     private var statusBadgeText: TextView? = null
     private var detailText: TextView? = null
     private var muteButton: Button? = null
     private var listenButton: Button? = null
+    private var pauseButton: Button? = null
 
     private var longPressActionMode = false
 
@@ -127,6 +135,8 @@ class GhostOverlayService : Service() {
         serviceScope.launch {
             GhostCompanionBus.orbState.collectLatest { st ->
                 orbView?.setCompanionState(st)
+                panelOrbView?.setCompanionState(st)
+                panelWaveView?.setCompanionState(st)
                 refreshCompactPanelContent()
                 updateNotificationIfRunning()
             }
@@ -150,8 +160,13 @@ class GhostOverlayService : Service() {
             GhostCompanionBus.lastReply.collectLatest { refreshCompactPanelContent() }
         }
         serviceScope.launch {
+            GhostCompanionBus.customUserName.collectLatest { refreshCompactPanelContent() }
+        }
+        serviceScope.launch {
             GhostCompanionBus.rmsLevel.collectLatest { rms ->
                 orbView?.setRms(rms)
+                panelOrbView?.setRms(rms)
+                panelWaveView?.setRms(rms)
             }
         }
     }
@@ -163,7 +178,7 @@ class GhostOverlayService : Service() {
         windowManager = wm
 
         val density = resources.displayMetrics.density
-        val sizePx = (66 * density).toInt()
+        val sizePx = (72 * density).toInt()
         val (savedX, savedY) = GhostCompanionBus.loadSavedState(this)
 
         val orb = FloatingOrbCanvasView(this).apply {
@@ -212,12 +227,14 @@ class GhostOverlayService : Service() {
         orb.setOnTouchListener { view, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    snapAnimator?.cancel()
                     initialX = params.x
                     initialY = params.y
                     touchX = event.rawX
                     touchY = event.rawY
                     moved = false
                     longPressed = false
+                    view.animate().scaleX(0.94f).scaleY(0.94f).setDuration(90L).start()
                     view.postDelayed(longPressRunnable, longPressTimeout)
                     true
                 }
@@ -241,9 +258,9 @@ class GhostOverlayService : Service() {
                 }
                 MotionEvent.ACTION_UP -> {
                     view.removeCallbacks(longPressRunnable)
+                    view.animate().scaleX(1f).scaleY(1f).setDuration(140L).start()
                     if (moved) {
-                        GhostCompanionBus.savePosition(this, params.x, params.y)
-                        updatePanelAnchorIfOpen()
+                        snapOrbToNearestEdge(wm, orb, params, sizePx)
                     } else if (!longPressed) {
                         if (panelView == null) showCompactPanel(showHideMoveHint = false)
                         else hideCompactPanel()
@@ -252,6 +269,7 @@ class GhostOverlayService : Service() {
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     view.removeCallbacks(longPressRunnable)
+                    view.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
                     true
                 }
                 else -> false
@@ -263,6 +281,40 @@ class GhostOverlayService : Service() {
         orbParams = params
     }
 
+    private fun snapOrbToNearestEdge(
+        wm: WindowManager,
+        orb: View,
+        params: WindowManager.LayoutParams,
+        sizePx: Int
+    ) {
+        val dm = resources.displayMetrics
+        val marginPx = (14 * dm.density).toInt()
+        val maxX = (dm.widthPixels - sizePx - marginPx).coerceAtLeast(marginPx)
+        val targetX = if (params.x + sizePx / 2 < dm.widthPixels / 2) marginPx else maxX
+        val startX = params.x
+
+        snapAnimator?.cancel()
+        snapAnimator = ValueAnimator.ofInt(startX, targetX).apply {
+            duration = 240L
+            interpolator = DecelerateInterpolator(1.6f)
+            addUpdateListener { anim ->
+                params.x = anim.animatedValue as Int
+                try {
+                    wm.updateViewLayout(orb, params)
+                    updatePanelAnchorIfOpen()
+                } catch (_: Exception) {
+                }
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    GhostCompanionBus.savePosition(this@GhostOverlayService, params.x, params.y)
+                    updatePanelAnchorIfOpen()
+                }
+            })
+            start()
+        }
+    }
+
     private fun showCompactPanel(showHideMoveHint: Boolean = false) {
         val wm = windowManager ?: return
         if (panelView != null) {
@@ -272,19 +324,22 @@ class GhostOverlayService : Service() {
 
         val d = resources.displayMetrics.density
         val pad = (14 * d).toInt()
-        val widthPx = (284 * d).toInt()
+        val widthPx = (304 * d).toInt()
 
         val cardBg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = 18 * d
-            setColor(Color.parseColor("#F4191A20"))
-            setStroke((1.4f * d).toInt(), Color.parseColor("#FFFF173D"))
+            cornerRadius = 22 * d
+            setColor(Color.parseColor("#F5111218"))
+            setStroke((1.5f * d).toInt(), Color.parseColor("#FFFF173D"))
         }
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBg
             setPadding(pad, pad, pad, pad)
+            alpha = 0f
+            scaleX = 0.90f
+            scaleY = 0.90f
         }
 
         val headerRow = LinearLayout(this).apply {
@@ -292,29 +347,63 @@ class GhostOverlayService : Service() {
             gravity = Gravity.CENTER_VERTICAL
         }
 
+        val miniOrb = FloatingOrbCanvasView(this).apply {
+            setCompanionState(GhostCompanionBus.orbState.value)
+            setRms(GhostCompanionBus.rmsLevel.value)
+            layoutParams = LinearLayout.LayoutParams((42 * d).toInt(), (42 * d).toInt()).apply {
+                marginEnd = (10 * d).toInt()
+            }
+        }
+        panelOrbView = miniOrb
+
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
         val titleTv = TextView(this).apply {
-            text = "GHOST COMPANION"
+            text = "GHOST ASSISTANT"
             setTextColor(Color.WHITE)
             textSize = 13f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
+        val subTv = TextView(this).apply {
+            text = "Hands-Free Companion"
+            setTextColor(Color.parseColor("#9BA1B0"))
+            textSize = 10.5f
+        }
+        subTitleText = subTv
+        titleCol.addView(titleTv)
+        titleCol.addView(subTv)
 
         val badgeTv = TextView(this).apply {
             textSize = 10f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding((8 * d).toInt(), (3 * d).toInt(), (8 * d).toInt(), (3 * d).toInt())
+            setPadding((9 * d).toInt(), (4 * d).toInt(), (9 * d).toInt(), (4 * d).toInt())
         }
         statusBadgeText = badgeTv
 
-        headerRow.addView(titleTv)
+        headerRow.addView(miniOrb)
+        headerRow.addView(titleCol)
         headerRow.addView(badgeTv)
         container.addView(headerRow)
 
+        val waveView = CompanionWaveformView(this).apply {
+            setCompanionState(GhostCompanionBus.orbState.value)
+            setRms(GhostCompanionBus.rmsLevel.value)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (30 * d).toInt()
+            ).apply {
+                topMargin = (8 * d).toInt()
+            }
+        }
+        panelWaveView = waveView
+        container.addView(waveView)
+
         val infoTv = TextView(this).apply {
             textSize = 12f
-            setTextColor(Color.parseColor("#B4B8C5"))
-            maxLines = 4
+            setTextColor(Color.parseColor("#D6DAE6"))
+            maxLines = 3
             ellipsize = TextUtils.TruncateAt.END
             setPadding(0, (8 * d).toInt(), 0, (10 * d).toInt())
         }
@@ -323,7 +412,7 @@ class GhostOverlayService : Service() {
 
         if (showHideMoveHint) {
             val hintTv = TextView(this).apply {
-                text = "Move & Hide Mode: Drag orb to reposition or tap Close Companion below."
+                text = "Drag orb anywhere to snap to screen edge, or close overlay below."
                 textSize = 11f
                 setTextColor(Color.parseColor("#FFFF4567"))
                 setPadding(0, 0, 0, (8 * d).toInt())
@@ -331,47 +420,39 @@ class GhostOverlayService : Service() {
             container.addView(hintTv)
         }
 
-        val row1 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        val btnListen = createOverlayButton(
-            label = "Listen",
-            primary = true
-        ) {
-            if (GhostCompanionBus.orbState.value == CompanionOrbState.LISTENING) {
-                GhostCompanionBus.dispatchStopListening(this)
-            } else {
-                GhostCompanionBus.dispatchStartListening(this)
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnListen = createOverlayButton(label = "Hands-Free", primary = true) {
+            when (GhostCompanionBus.orbState.value) {
+                CompanionOrbState.PAUSED -> GhostCompanionBus.dispatchResumeListening(this)
+                CompanionOrbState.LISTENING -> GhostCompanionBus.dispatchStopListening(this)
+                else -> GhostCompanionBus.dispatchStartListening(this)
             }
         }
         listenButton = btnListen
 
-        val btnStop = createOverlayButton(
-            label = "Stop",
-            primary = false
-        ) {
-            GhostCompanionBus.dispatchStopListening(this)
+        val btnPause = createOverlayButton(label = "Pause", primary = false) {
+            if (GhostCompanionBus.orbState.value == CompanionOrbState.PAUSED) {
+                GhostCompanionBus.dispatchResumeListening(this)
+            } else {
+                GhostCompanionBus.dispatchPauseListening(this)
+            }
         }
+        pauseButton = btnPause
+
         row1.addView(btnListen, weightedBtnParams(d, rightMargin = true))
-        row1.addView(btnStop, weightedBtnParams(d, rightMargin = false))
+        row1.addView(btnPause, weightedBtnParams(d, rightMargin = false))
         container.addView(row1)
 
         val row2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, (6 * d).toInt(), 0, 0)
         }
-        val btnMute = createOverlayButton(
-            label = "Mute Mic",
-            primary = false
-        ) {
+        val btnMute = createOverlayButton(label = "Mute Mic", primary = false) {
             GhostCompanionBus.dispatchToggleMute(this)
         }
         muteButton = btnMute
 
-        val btnOpen = createOverlayButton(
-            label = "Full App",
-            primary = false
-        ) {
+        val btnOpen = createOverlayButton(label = "Open HUD", primary = false) {
             hideCompactPanel()
             val launch = Intent(this, MainActivity::class.java).apply {
                 action = "com.example.action.VOICE"
@@ -387,11 +468,11 @@ class GhostOverlayService : Service() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, (6 * d).toInt(), 0, 0)
         }
-        val btnClosePanel = createOverlayButton("Collapse", primary = false) { hideCompactPanel() }
-        val btnCloseService = createOverlayButton("Close Companion", primary = false, danger = true) {
+        val btnCollapse = createOverlayButton("Collapse", primary = false) { hideCompactPanel() }
+        val btnCloseService = createOverlayButton("Stop Overlay", primary = false, danger = true) {
             stopAndRemove()
         }
-        row3.addView(btnClosePanel, weightedBtnParams(d, rightMargin = true))
+        row3.addView(btnCollapse, weightedBtnParams(d, rightMargin = true))
         row3.addView(btnCloseService, weightedBtnParams(d, rightMargin = false))
         container.addView(row3)
 
@@ -404,7 +485,7 @@ class GhostOverlayService : Service() {
 
         val dm = resources.displayMetrics
         val anchorX = (orbParams?.x ?: 24).coerceIn(12, (dm.widthPixels - widthPx - 12).coerceAtLeast(12))
-        val anchorY = ((orbParams?.y ?: 260) + (74 * d).toInt()).coerceIn(24, (dm.heightPixels - (260 * d).toInt()).coerceAtLeast(24))
+        val anchorY = ((orbParams?.y ?: 260) + (78 * d).toInt()).coerceIn(24, (dm.heightPixels - (320 * d).toInt()).coerceAtLeast(24))
 
         val pParams = WindowManager.LayoutParams(
             widthPx,
@@ -421,6 +502,13 @@ class GhostOverlayService : Service() {
         wm.addView(container, pParams)
         panelView = container
         panelParams = pParams
+        container.animate()
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(190L)
+            .setInterpolator(OvershootInterpolator(0.8f))
+            .start()
         refreshCompactPanelContent()
     }
 
@@ -430,9 +518,9 @@ class GhostOverlayService : Service() {
         val op = orbParams ?: return
         val d = resources.displayMetrics.density
         val dm = resources.displayMetrics
-        val widthPx = (284 * d).toInt()
+        val widthPx = (304 * d).toInt()
         pp.x = op.x.coerceIn(12, (dm.widthPixels - widthPx - 12).coerceAtLeast(12))
-        pp.y = (op.y + (74 * d).toInt()).coerceIn(24, (dm.heightPixels - (260 * d).toInt()).coerceAtLeast(24))
+        pp.y = (op.y + (78 * d).toInt()).coerceIn(24, (dm.heightPixels - (320 * d).toInt()).coerceAtLeast(24))
         try {
             windowManager?.updateViewLayout(pv, pp)
         } catch (_: Exception) {
@@ -449,10 +537,14 @@ class GhostOverlayService : Service() {
         }
         panelView = null
         panelParams = null
+        panelOrbView = null
+        panelWaveView = null
+        subTitleText = null
         statusBadgeText = null
         detailText = null
         muteButton = null
         listenButton = null
+        pauseButton = null
     }
 
     private fun refreshCompactPanelContent() {
@@ -462,11 +554,18 @@ class GhostOverlayService : Service() {
         val err = GhostCompanionBus.errorText.value
         val transcript = GhostCompanionBus.lastTranscript.value
         val reply = GhostCompanionBus.lastReply.value
+        val customName = GhostCompanionBus.customUserName.value
+
+        subTitleText?.text = if (customName.isNotBlank()) {
+            "Assisting $customName"
+        } else {
+            "Hands-Free Companion"
+        }
 
         statusBadgeText?.apply {
             text = if (muted && state == CompanionOrbState.IDLE) "MUTED" else state.label
             val color = when {
-                state == CompanionOrbState.ERROR -> Color.parseColor("#FFFFB74D")
+                state == CompanionOrbState.ERROR || state == CompanionOrbState.PAUSED -> Color.parseColor("#FFFFB74D")
                 state == CompanionOrbState.LISTENING || state == CompanionOrbState.THINKING || state == CompanionOrbState.SPEAKING -> Color.parseColor("#FFFF173D")
                 muted -> Color.parseColor("#FF8E95A6")
                 else -> Color.parseColor("#FF2EE59D")
@@ -486,6 +585,8 @@ class GhostOverlayService : Service() {
                 state == CompanionOrbState.LISTENING && transcript.isNotBlank() -> "Heard: \"$transcript\""
                 state == CompanionOrbState.SPEAKING && reply.isNotBlank() -> reply
                 transcript.isNotBlank() && state == CompanionOrbState.THINKING -> "Processing: \"$transcript\""
+                state == CompanionOrbState.IDLE && customName.isNotBlank() ->
+                    "Ready for you, $customName. Tap Hands-Free to talk."
                 else -> status
             }
             text = line
@@ -495,7 +596,12 @@ class GhostOverlayService : Service() {
             )
         }
 
-        listenButton?.text = if (state == CompanionOrbState.LISTENING) "Listening..." else "Start Listen"
+        listenButton?.text = when (state) {
+            CompanionOrbState.LISTENING -> "Stop"
+            CompanionOrbState.PAUSED -> "Resume"
+            else -> "Hands-Free"
+        }
+        pauseButton?.text = if (state == CompanionOrbState.PAUSED) "Resume" else "Pause"
         muteButton?.text = if (muted) "Unmute Mic" else "Mute Mic"
     }
 
@@ -530,7 +636,7 @@ class GhostOverlayService : Service() {
             setPadding((6 * d).toInt(), 0, (6 * d).toInt(), 0)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = 11 * d
+                cornerRadius = 12 * d
                 setColor(bgColor)
                 setStroke((1f * d).toInt(), strokeColor)
             }
@@ -558,6 +664,7 @@ class GhostOverlayService : Service() {
     }
 
     private fun stopAndRemove() {
+        snapAnimator?.cancel()
         hideCompactPanel()
         removeOrb()
         _isRunning.value = false
@@ -578,6 +685,7 @@ class GhostOverlayService : Service() {
     }
 
     override fun onDestroy() {
+        snapAnimator?.cancel()
         serviceScope.cancel()
         hideCompactPanel()
         removeOrb()
@@ -633,7 +741,7 @@ class GhostOverlayService : Service() {
         val subtitle = when {
             muted -> "Mic Muted • Tap orb for panel"
             state == CompanionOrbState.ERROR -> GhostCompanionBus.errorText.value ?: "Companion error"
-            else -> "State: ${state.label} • Drag to move, tap for panel"
+            else -> "State: ${state.label} • Drag to snap, tap for animated panel"
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -649,6 +757,71 @@ class GhostOverlayService : Service() {
             .build()
     }
 
+    private class CompanionWaveformView(context: Context) : View(context) {
+        private var state: CompanionOrbState = CompanionOrbState.IDLE
+        private var rms: Float = 0f
+        private var phase: Float = 0f
+
+        private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val animator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 1200L
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = LinearInterpolator()
+            addUpdateListener { anim ->
+                phase = anim.animatedValue as Float
+                invalidate()
+            }
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            if (!animator.isStarted) animator.start()
+        }
+
+        override fun onDetachedFromWindow() {
+            animator.cancel()
+            super.onDetachedFromWindow()
+        }
+
+        fun setCompanionState(newState: CompanionOrbState) {
+            state = newState
+            invalidate()
+        }
+
+        fun setRms(level: Float) {
+            rms = level.coerceIn(0f, 1f)
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val barCount = 16
+            val gap = 6f
+            val barW = ((width - gap * (barCount - 1)) / barCount).coerceAtLeast(3f)
+            val level = when (state) {
+                CompanionOrbState.LISTENING -> rms.coerceAtLeast(0.28f)
+                CompanionOrbState.SPEAKING -> rms.coerceAtLeast(0.62f)
+                CompanionOrbState.THINKING -> 0.42f
+                CompanionOrbState.PAUSED -> 0.08f
+                CompanionOrbState.ERROR -> 0.14f
+                CompanionOrbState.IDLE -> 0.16f
+            }
+            for (i in 0 until barCount) {
+                val wave = abs(sin((phase * Math.PI * 2.0) + i * 0.55)).toFloat()
+                val h = (height * (0.14f + 0.86f * level * wave)).coerceIn(4f, height.toFloat())
+                val x = i * (barW + gap)
+                val y = (height - h) / 2f
+                barPaint.color = when {
+                    state == CompanionOrbState.ERROR || state == CompanionOrbState.PAUSED ->
+                        Color.parseColor("#FFFFB74D")
+                    i % 4 == 0 -> Color.WHITE
+                    else -> Color.parseColor("#FFFF173D")
+                }
+                canvas.drawRoundRect(RectF(x, y, x + barW, y + h), 4f, 4f, barPaint)
+            }
+        }
+    }
+
     private class FloatingOrbCanvasView(context: Context) : View(context) {
         private var state: CompanionOrbState = CompanionOrbState.IDLE
         private var rms: Float = 0f
@@ -661,6 +834,7 @@ class GhostOverlayService : Service() {
         }
         private val logoPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+        private val auraPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val wavePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -670,7 +844,7 @@ class GhostOverlayService : Service() {
         private var shaderInitialized = false
 
         private val animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 1600L
+            duration = 1400L
             repeatCount = ValueAnimator.INFINITE
             interpolator = LinearInterpolator()
             addUpdateListener { anim ->
@@ -704,43 +878,69 @@ class GhostOverlayService : Service() {
             val cx = width / 2f
             val cy = height / 2f
             val maxR = min(width, height) / 2f - 4f
-            val coreR = maxR * 0.72f
+            val coreR = maxR * 0.70f
+
+            // Ambient radial neon glow
+            val auraAlpha = when (state) {
+                CompanionOrbState.LISTENING, CompanionOrbState.SPEAKING -> 145
+                CompanionOrbState.THINKING -> 125
+                CompanionOrbState.PAUSED -> 55
+                else -> 80
+            }
+            val auraColor = if (state == CompanionOrbState.PAUSED || state == CompanionOrbState.ERROR) {
+                Color.argb(auraAlpha, 255, 183, 77)
+            } else {
+                Color.argb(auraAlpha, 255, 23, 61)
+            }
+            auraPaint.shader = RadialGradient(
+                cx,
+                cy,
+                maxR,
+                intArrayOf(auraColor, Color.TRANSPARENT),
+                floatArrayOf(0.45f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy, maxR, auraPaint)
 
             // Ambient outer ring animation per state
             when (state) {
                 CompanionOrbState.LISTENING -> {
-                    val blink = if (((phase * 4f).toInt() % 2) == 0) 235 else 115
+                    val blink = if (((phase * 4f).toInt() % 2) == 0) 245 else 130
                     val ringR = coreR + (maxR - coreR) * phase
                     glowPaint.color = Color.argb(blink, 255, 23, 61)
                     glowPaint.strokeWidth = 5f
                     canvas.drawCircle(cx, cy, ringR, glowPaint)
 
                     val ringR2 = coreR + (maxR - coreR) * ((phase + 0.5f) % 1f)
-                    glowPaint.color = Color.argb((190 * (1f - ((phase + 0.5f) % 1f))).toInt().coerceIn(30, 220), 255, 69, 103)
+                    glowPaint.color = Color.argb((200 * (1f - ((phase + 0.5f) % 1f))).toInt().coerceIn(30, 220), 255, 69, 103)
                     glowPaint.strokeWidth = 3f
                     canvas.drawCircle(cx, cy, ringR2, glowPaint)
                 }
                 CompanionOrbState.THINKING -> {
                     val pulse = 0.7f + 0.3f * sin(phase * Math.PI * 2.0).toFloat()
-                    glowPaint.color = Color.argb((180 * pulse).toInt(), 255, 23, 61)
+                    glowPaint.color = Color.argb((210 * pulse).toInt(), 255, 23, 61)
                     glowPaint.strokeWidth = 5f
                     val arcRect = RectF(cx - maxR * 0.90f, cy - maxR * 0.90f, cx + maxR * 0.90f, cy + maxR * 0.90f)
-                    canvas.drawArc(arcRect, phase * 360f, 200f, false, glowPaint)
+                    canvas.drawArc(arcRect, phase * 360f, 180f, false, glowPaint)
+                    glowPaint.color = Color.argb(140, 255, 255, 255)
+                    glowPaint.strokeWidth = 2.5f
+                    canvas.drawArc(arcRect, -phase * 360f + 90f, 95f, false, glowPaint)
                 }
                 CompanionOrbState.SPEAKING -> {
-                    glowPaint.color = Color.argb(210, 255, 23, 61)
-                    glowPaint.strokeWidth = 4f
-                    canvas.drawCircle(cx, cy, coreR + 6f, glowPaint)
+                    val scaleWave = 0.5f + 0.5f * sin(phase * Math.PI * 4.0).toFloat()
+                    glowPaint.color = Color.argb((150 + 90 * scaleWave).toInt(), 255, 23, 61)
+                    glowPaint.strokeWidth = 4.5f
+                    canvas.drawCircle(cx, cy, coreR + 5f + 4f * scaleWave, glowPaint)
                 }
-                CompanionOrbState.ERROR -> {
+                CompanionOrbState.PAUSED, CompanionOrbState.ERROR -> {
                     glowPaint.color = Color.parseColor("#FFFFB74D")
-                    glowPaint.strokeWidth = 5f
-                    canvas.drawCircle(cx, cy, coreR + 5f, glowPaint)
+                    glowPaint.strokeWidth = 4.5f
+                    canvas.drawCircle(cx, cy, coreR + 4f, glowPaint)
                 }
                 CompanionOrbState.IDLE -> {
                     val breathe = 0.45f + 0.45f * sin(phase * Math.PI * 2.0).toFloat()
-                    glowPaint.color = Color.argb((90 + 95 * breathe).toInt(), 255, 23, 61)
-                    glowPaint.strokeWidth = 3f
+                    glowPaint.color = Color.argb((100 + 110 * breathe).toInt(), 255, 23, 61)
+                    glowPaint.strokeWidth = 3.2f
                     canvas.drawCircle(cx, cy, coreR + 3f, glowPaint)
                 }
             }
@@ -765,13 +965,17 @@ class GhostOverlayService : Service() {
                 canvas.drawCircle(cx, cy, coreR * 0.92f, logoPaint)
             }
 
-            // Neon red border ring
-            glowPaint.color = if (state == CompanionOrbState.ERROR) Color.parseColor("#FFFFB74D") else Color.parseColor("#FFFF173D")
+            // Neon border ring
+            glowPaint.color = if (state == CompanionOrbState.ERROR || state == CompanionOrbState.PAUSED) {
+                Color.parseColor("#FFFFB74D")
+            } else {
+                Color.parseColor("#FFFF173D")
+            }
             glowPaint.strokeWidth = 4f
             canvas.drawCircle(cx, cy, coreR, glowPaint)
 
-            // Speaking audio waveform overlay at bottom of orb
-            if (state == CompanionOrbState.SPEAKING || (state == CompanionOrbState.LISTENING && rms > 0.05f)) {
+            // Live audio waveform overlay inside orb
+            if (state == CompanionOrbState.SPEAKING || (state == CompanionOrbState.LISTENING && rms > 0.04f)) {
                 val barCount = 5
                 val barW = 4f
                 val gap = 4f

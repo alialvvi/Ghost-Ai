@@ -39,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.ai.GhostPersonaFormatter
 import com.example.ui.components.*
 import com.example.ui.navigation.GhostRoute
 import com.example.ui.theme.*
@@ -87,7 +88,7 @@ fun DashboardScreen(
     val micLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) viewModel.startVoiceListening()
+        if (granted) viewModel.startHandsFreeListening()
     }
 
     val assistantState = remember(isOnline, isListening, isSpeaking, streamState) {
@@ -108,18 +109,12 @@ fun DashboardScreen(
             ?: "Operator"
     }
 
-    val preferredName = remember(settings.userNickname, firstName) {
-        settings.userNickname.trim().ifBlank { firstName }
-    }
-
-    val greeting = remember(preferredName) {
-        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
-        val period = when {
-            hour < 12 -> "Good morning"
-            hour < 17 -> "Good afternoon"
-            else -> "Good evening"
-        }
-        "$period, $preferredName"
+    val greeting = remember(settings.userNickname, firstName, settings.languageMode) {
+        GhostPersonaFormatter.formatDashboardGreeting(
+            customName = settings.userNickname,
+            fallbackName = firstName,
+            languageMode = settings.languageMode
+        )
     }
 
     val quickActions = listOf(
@@ -373,6 +368,7 @@ fun DashboardScreen(
 
                         Spacer(modifier = Modifier.height(14.dp))
 
+                        val isHandsFreePaused by viewModel.isHandsFreePaused.collectAsStateWithLifecycle()
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -380,12 +376,14 @@ fun DashboardScreen(
                         ) {
                             GhostPrimaryButton(
                                 text = when {
-                                    isListening -> "Stop Listening"
+                                    isListening -> "Pause Listening"
+                                    isHandsFreePaused -> "Resume GHOST"
                                     isSpeaking -> "Interrupt Ghost"
                                     else -> "Talk to GHOST"
                                 },
                                 icon = when {
-                                    isListening -> Icons.Outlined.StopCircle
+                                    isListening -> Icons.Outlined.Pause
+                                    isHandsFreePaused -> Icons.Outlined.PlayArrow
                                     isSpeaking -> Icons.Outlined.VolumeOff
                                     else -> Icons.Outlined.Mic
                                 },
@@ -393,14 +391,15 @@ fun DashboardScreen(
                                 testTag = "talk_to_ghost_button",
                                 onClick = {
                                     when {
-                                        isListening -> viewModel.stopVoiceListening()
+                                        isListening -> viewModel.pauseHandsFreeListening()
+                                        isHandsFreePaused -> viewModel.resumeHandsFreeListening()
                                         isSpeaking -> viewModel.interruptVoiceSpeaking()
                                         else -> {
                                             val granted = ContextCompat.checkSelfPermission(
                                                 context,
                                                 Manifest.permission.RECORD_AUDIO
                                             ) == PackageManager.PERMISSION_GRANTED
-                                            if (granted) viewModel.startVoiceListening()
+                                            if (granted) viewModel.startHandsFreeListening()
                                             else showMicPermissionRationale = true
                                         }
                                     }

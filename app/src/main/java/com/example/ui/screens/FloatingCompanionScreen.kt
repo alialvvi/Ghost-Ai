@@ -32,6 +32,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.ai.GhostPersonaFormatter
 import com.example.automation.SettingsPanel
 import com.example.overlay.CompanionOrbState
 import com.example.overlay.GhostCompanionBus
@@ -95,6 +96,7 @@ fun FloatingCompanionScreen(
             CompanionOrbState.LISTENING -> GhostAssistantState.LISTENING
             CompanionOrbState.THINKING -> GhostAssistantState.THINKING
             CompanionOrbState.SPEAKING -> GhostAssistantState.SPEAKING
+            CompanionOrbState.PAUSED,
             CompanionOrbState.ERROR -> GhostAssistantState.OFFLINE
             CompanionOrbState.IDLE -> GhostAssistantState.ONLINE
         }
@@ -188,6 +190,14 @@ fun FloatingCompanionScreen(
 
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(statusText, style = MaterialTheme.typography.titleMedium, color = GhostWhite)
+                    if (settings.userNickname.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = GhostPersonaFormatter.formatSamplePreview(settings.userNickname, settings.languageMode),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = GhostCrimsonBright
+                        )
+                    }
                     if (!errorText.isNullOrBlank()) {
                         Spacer(modifier = Modifier.height(6.dp))
                         GhostErrorBanner(message = errorText!!)
@@ -243,20 +253,43 @@ fun FloatingCompanionScreen(
                 Spacer(modifier = Modifier.height(12.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     GhostPrimaryButton(
-                        text = if (orbState == CompanionOrbState.LISTENING) "Stop Listening" else "Start Listening",
-                        icon = if (orbState == CompanionOrbState.LISTENING) Icons.Outlined.StopCircle else Icons.Outlined.Mic,
+                        text = when (orbState) {
+                            CompanionOrbState.LISTENING -> "Stop Listening"
+                            CompanionOrbState.PAUSED -> "Resume Voice"
+                            else -> "Hands-Free"
+                        },
+                        icon = when (orbState) {
+                            CompanionOrbState.LISTENING -> Icons.Outlined.StopCircle
+                            CompanionOrbState.PAUSED -> Icons.Outlined.PlayArrow
+                            else -> Icons.Outlined.Mic
+                        },
                         modifier = Modifier.weight(1f),
                         testTag = "companion_listen_button",
                         onClick = {
-                            if (orbState == CompanionOrbState.LISTENING) {
-                                GhostCompanionBus.dispatchStopListening(context)
-                            } else if (micGranted) {
-                                GhostCompanionBus.dispatchStartListening(context)
-                            } else {
-                                micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            when {
+                                orbState == CompanionOrbState.LISTENING -> GhostCompanionBus.dispatchStopListening(context)
+                                orbState == CompanionOrbState.PAUSED && micGranted -> GhostCompanionBus.dispatchResumeListening(context)
+                                micGranted -> GhostCompanionBus.dispatchStartListening(context)
+                                else -> micLauncher.launch(Manifest.permission.RECORD_AUDIO)
                             }
                         }
                     )
+                    GhostOutlinedButton(
+                        text = if (orbState == CompanionOrbState.PAUSED) "Resume" else "Pause",
+                        icon = if (orbState == CompanionOrbState.PAUSED) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
+                        modifier = Modifier.weight(1f).testTag("companion_pause_button"),
+                        onClick = {
+                            if (orbState == CompanionOrbState.PAUSED) {
+                                if (micGranted) GhostCompanionBus.dispatchResumeListening(context)
+                                else micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            } else {
+                                GhostCompanionBus.dispatchPauseListening(context)
+                            }
+                        }
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     GhostOutlinedButton(
                         text = if (isMicMuted) "Unmute Mic" else "Mute Mic",
                         icon = if (isMicMuted) Icons.Outlined.MicOff else Icons.Outlined.MicNone,

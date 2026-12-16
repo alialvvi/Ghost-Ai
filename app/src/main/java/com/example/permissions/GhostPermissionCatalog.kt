@@ -33,7 +33,6 @@ enum class PermissionCategory(val label: String) {
     CAMERA("Camera & Images"),
     COMMS("Contacts & Comms"),
     CALENDAR("Calendar & Reminders"),
-    LOCATION("Location"),
     BLUETOOTH("Bluetooth & Nearby"),
     BACKGROUND("Notifications & Background"),
     DISPLAY("Display & System"),
@@ -104,9 +103,6 @@ object GhostPermissionCatalog {
         } else {
             hasRuntime(context, Manifest.permission.BLUETOOTH)
         }
-
-        val locGranted = hasRuntime(context, Manifest.permission.ACCESS_COARSE_LOCATION) ||
-            hasRuntime(context, Manifest.permission.ACCESS_FINE_LOCATION)
 
         val raw = listOf(
             // A. Microphone and Voice
@@ -181,41 +177,28 @@ object GhostPermissionCatalog {
                 isGranted = hasRuntime(context, Manifest.permission.CALL_PHONE)
             ),
             GhostPermissionItem(
-                id = "call_log",
-                title = "Call Log Summary (Optional)",
-                category = PermissionCategory.COMMS,
-                explanation = "Reads missed/recent call summaries only when you explicitly inspect calls inside Automation & Comms.",
-                featureAffected = "Missed call badge summaries in Comms remain hidden; calling and dialer still work.",
-                troubleshooting = "Play Policy notice: only request if you need in-app call history summaries.",
-                kind = PermissionKind.RUNTIME,
-                runtimePermission = Manifest.permission.READ_CALL_LOG,
-                isGranted = hasRuntime(context, Manifest.permission.READ_CALL_LOG)
-            ),
-            GhostPermissionItem(
                 id = "sms",
-                title = "SMS Messaging (Optional SEND/READ_SMS)",
+                title = "SMS Composer (Zero-Permission Intent)",
                 category = PermissionCategory.COMMS,
-                explanation = "Optional on-demand SMS dispatch after explicit confirmation. Without it, GHOST opens your default SMS app prefilled via Intent.ACTION_SENDTO.",
-                featureAffected = "Direct background SMS send falls back to opening your default SMS composer.",
-                troubleshooting = "Play Policy compliant: SMS composer fallback works with zero SMS permissions.",
-                kind = PermissionKind.RUNTIME,
-                runtimePermission = Manifest.permission.SEND_SMS,
-                runtimePermissionsGroup = listOf(Manifest.permission.SEND_SMS, Manifest.permission.READ_SMS),
-                isGranted = hasRuntime(context, Manifest.permission.SEND_SMS) && hasRuntime(context, Manifest.permission.READ_SMS)
+                explanation = "GHOST drafts SMS messages using Android's zero-permission Intent.ACTION_SENDTO composer instead of requesting restricted SMS permissions.",
+                featureAffected = "Always available — opens your default Messages app prefilled for your final review.",
+                troubleshooting = "Play Policy compliant: zero SEND_SMS or READ_SMS permissions requested.",
+                kind = PermissionKind.ZERO_PERMISSION_API,
+                isGranted = true,
+                statusBadge = "ZERO-PERM READY"
             ),
 
             // D. Calendar and Reminders
             GhostPermissionItem(
                 id = "calendar",
-                title = "Calendar (READ & WRITE_CALENDAR)",
+                title = "Calendar Agenda (READ_CALENDAR)",
                 category = PermissionCategory.CALENDAR,
-                explanation = "Reads upcoming agenda items for Morning Briefing and Reminders, and supports creating calendar events.",
+                explanation = "Reads upcoming agenda items for Morning Briefing and Reminders. Creating new events uses Android's zero-permission Calendar Intent.",
                 featureAffected = "Device Calendar agenda list stays empty; local Room reminders and AlarmManager still work.",
                 troubleshooting = "Allow Calendar access in App Settings -> Permissions -> Calendar.",
                 kind = PermissionKind.RUNTIME,
                 runtimePermission = Manifest.permission.READ_CALENDAR,
-                runtimePermissionsGroup = listOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR),
-                isGranted = hasRuntime(context, Manifest.permission.READ_CALENDAR) && hasRuntime(context, Manifest.permission.WRITE_CALENDAR)
+                isGranted = hasRuntime(context, Manifest.permission.READ_CALENDAR)
             ),
             GhostPermissionItem(
                 id = "exact_alarm",
@@ -226,20 +209,6 @@ object GhostPermissionCatalog {
                 troubleshooting = "Tap Allow Permission to open Alarms & Reminders special access settings.",
                 kind = PermissionKind.SPECIAL_SETTINGS,
                 isGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) am.canScheduleExactAlarms() else true
-            ),
-
-            // E. Location
-            GhostPermissionItem(
-                id = "location",
-                title = "Location (Coarse / Fine — Contextual)",
-                category = PermissionCategory.LOCATION,
-                explanation = "Requested only when you ask for local weather or driving context. Background location is intentionally NOT requested to protect privacy.",
-                featureAffected = "Weather uses your configured city setting instead of GPS coordinates.",
-                troubleshooting = "Enable 'While using the app' in App Settings -> Permissions -> Location.",
-                kind = PermissionKind.RUNTIME,
-                runtimePermission = Manifest.permission.ACCESS_COARSE_LOCATION,
-                runtimePermissionsGroup = listOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION),
-                isGranted = locGranted
             ),
 
             // F. Bluetooth and Nearby Devices

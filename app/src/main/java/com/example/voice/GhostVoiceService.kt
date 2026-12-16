@@ -19,10 +19,13 @@ import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.ai.GhostAiRepository
+import com.example.ai.GhostPersonaFormatter
+import com.example.ai.NaturalNameThrottler
 import com.example.automation.CommandIntent
 import com.example.automation.GhostCommandInterpreter
 import com.example.automation.PhoneControlEngine
 import com.example.data.preferences.GhostPreferencesRepository
+import com.example.data.preferences.LanguageMode
 import com.example.overlay.CompanionOrbState
 import com.example.overlay.GhostCompanionBus
 import kotlinx.coroutines.CoroutineScope
@@ -44,6 +47,7 @@ class GhostVoiceService : Service() {
     private var aiRepo: GhostAiRepository? = null
     private var prefsRepo: GhostPreferencesRepository? = null
     private var phoneControl: PhoneControlEngine? = null
+    private val nameThrottler = NaturalNameThrottler()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -56,26 +60,72 @@ class GhostVoiceService : Service() {
         voiceEngine = GhostVoiceEngine(this)
 
         serviceScope.launch {
-            voiceEngine?.isSpeaking?.collectLatest { speaking ->
-                if (speaking) {
-                    GhostCompanionBus.updateState(CompanionOrbState.SPEAKING, "Speaking...")
-                } else if (GhostCompanionBus.orbState.value == CompanionOrbState.SPEAKING) {
-                    GhostCompanionBus.updateState(CompanionOrbState.IDLE, "Ready • Tap orb for controls")
+            voiceEngine?.voiceLoopState?.collectLatest { loop ->
+                if (!GhostCompanionBus.hasRegisteredHandler()) {
+                    when (loop) {
+                        VoiceLoopState.LISTENING ->
+                            GhostCompanionBus.updateState(CompanionOrbState.LISTENING, "Hands-free listening...")
+                        VoiceLoopState.PAUSED ->
+                            GhostCompanionBus.updateState(CompanionOrbState.PAUSED, "Hands-free paused")
+                        VoiceLoopState.PROCESSING ->
+                            GhostCompanionBus.updateState(CompanionOrbState.THINKING, "Processing...")
+                        VoiceLoopState.SPEAKING ->
+                            GhostCompanionBus.updateState(CompanionOrbState.SPEAKING, "Speaking...")
+                        VoiceLoopState.ERROR -> Unit
+                        VoiceLoopState.IDLE ->
+                            GhostCompanionBus.updateState(CompanionOrbState.IDLE, "Ready • Tap orb for controls")
+                    }
                 }
             }
         }
+
         serviceScope.launch {
             voiceEngine?.rmsDb?.collectLatest { rms ->
-                GhostCompanionBus.updateRms(rms)
+                if (!GhostCompanionBus.hasRegisteredHandler()) {
+                    GhostCompanionBus.updateRms(rms)
+                }
+            }
+        }
+
+        serviceScope.launch {
+            GhostCompanionBus.orbState.collectLatest {
+                updateNotificationIfRunning()
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val wakeWordExtra = intent?.getStringExtra(EXTRA_WAKE_WORD)?.takeIf { it.isNotBlank() }
+        val wakeWord = wakeWordExtra ?: _activeWakeWord.value
+
         when (intent?.action) {
             ACTION_STOP -> {
+                if (GhostCompanionBus.hasRegisteredHandler()) {
+                    GhostCompanionBus.dispatchStopListening(this)
+                }
                 stopHandsFree()
                 return START_NOT_STICKY
+            }
+            ACTION_PAUSE -> {
+                _isPaused.value = true
+                if (GhostCompanionBus.hasRegisteredHandler()) {
+                    GhostCompanionBus.dispatchPauseListening(this)
+                } else {
+                    voiceEngine?.pauseHandsFree()
+                    GhostCompanionBus.updateState(CompanionOrbState.PAUSED, "Hands-free paused")
+                }
+                ensureForeground(wakeWord)
+                return START_STICKY
+            }
+            ACTION_RESUME -> {
+                _isPaused.value = false
+                ensureForeground(wakeWord)
+                if (GhostCompanionBus.hasRegisteredHandler()) {
+                    GhostCompanionBus.dispatchResumeListening(this)
+                } else {
+                    startBackgroundHandsFreeLoop()
+                }
+                return START_STICKY
             }
             ACTION_TRIGGER_LISTEN -> {
                 val launch = Intent(this, MainActivity::class.java).apply {
@@ -83,21 +133,35 @@ class GhostVoiceService : Service() {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 }
                 startActivity(launch)
+                ensureForeground(wakeWord)
+                return START_STICKY
             }
             ACTION_COMPANION_STOP -> {
-                voiceEngine?.stopListening()
-                voiceEngine?.interruptSpeaking()
+                voiceEngine?.stopHandsFreeLoop()
+                _isPaused.value = false
                 GhostCompanionBus.updateState(CompanionOrbState.IDLE, "Listening stopped")
+                ensureForeground(wakeWord)
+                return START_STICKY
             }
             ACTION_COMPANION_LISTEN -> {
-                ensureForeground(intent.getStringExtra(EXTRA_WAKE_WORD) ?: _activeWakeWord.value)
-                startCompanionListeningCycle()
+                _isPaused.value = false
+                ensureForeground(wakeWord)
+                startBackgroundHandsFreeLoop()
+                return START_STICKY
+            }
+            ACTION_FOREGROUND_KEEPALIVE -> {
+                _isPaused.value = false
+                ensureForeground(wakeWord)
                 return START_STICKY
             }
         }
 
-        val wakeWord = intent?.getStringExtra(EXTRA_WAKE_WORD) ?: _activeWakeWord.value
+        // Default ACTION_START (or system STICKY restart)
+        _isPaused.value = false
         ensureForeground(wakeWord)
+        if (!GhostCompanionBus.hasRegisteredHandler()) {
+            startBackgroundHandsFreeLoop()
+        }
         return START_STICKY
     }
 
@@ -126,7 +190,7 @@ class GhostVoiceService : Service() {
         _isRunning.value = true
     }
 
-    private fun startCompanionListeningCycle() {
+    private fun startBackgroundHandsFreeLoop() {
         val micGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         if (!micGranted) {
@@ -139,9 +203,9 @@ class GhostVoiceService : Service() {
         }
         if (GhostCompanionBus.isMicMuted.value) {
             GhostCompanionBus.updateState(
-                CompanionOrbState.ERROR,
+                CompanionOrbState.PAUSED,
                 status = "Microphone muted",
-                error = "Unmute microphone before listening."
+                error = "Unmute microphone to resume listening."
             )
             return
         }
@@ -149,18 +213,44 @@ class GhostVoiceService : Service() {
         val engine = voiceEngine ?: return
         serviceScope.launch {
             val cfg = prefsRepo?.getSettingsOnce()
+            val lang = cfg?.languageMode ?: LanguageMode.ENGLISH
+            val wakeWord = (cfg?.wakeWord ?: _activeWakeWord.value).ifBlank { "Hey Ghost" }
+            val requireWake = cfg?.wakeWordRequiredInHandsFree ?: false
+
+            val customUserName = cfg?.userNickname.orEmpty()
+            GhostCompanionBus.setCustomUserName(this@GhostVoiceService, customUserName)
+
+            _activeWakeWord.value = wakeWord
             engine.applyVoiceConfiguration(
-                languageMode = cfg?.languageMode ?: com.example.data.preferences.LanguageMode.ENGLISH,
-                pitch = cfg?.voicePitch ?: 0.72f,
+                languageMode = lang,
+                pitch = cfg?.voicePitch ?: 0.74f,
                 rate = cfg?.voiceRate ?: 0.94f,
-                preferredVoiceName = cfg?.preferredMaleVoiceName ?: ""
+                preferredVoiceName = cfg?.preferredMaleVoiceName ?: "",
+                geminiVoiceName = cfg?.geminiSpeechVoiceName ?: "Charon",
+                enableNeuralVoice = cfg?.neuralVoiceEnabled ?: true
             )
-            GhostCompanionBus.updateState(CompanionOrbState.LISTENING, "Listening...")
-            engine.startListening(
-                languageMode = cfg?.languageMode ?: com.example.data.preferences.LanguageMode.ENGLISH,
-                onFinalResult = { spoken ->
-                    GhostCompanionBus.updateTranscript(spoken)
-                    handleBackgroundSpokenCommand(spoken, cfg?.aiModel ?: "gemini-4-hydrogen")
+            val listeningBanner = if (requireWake) {
+                "Listening for \"$wakeWord\"..."
+            } else {
+                GhostPersonaFormatter.formatListeningAcknowledgement(customUserName, lang)
+            }
+            GhostCompanionBus.updateState(
+                CompanionOrbState.LISTENING,
+                status = listeningBanner
+            )
+            engine.startHandsFreeLoop(
+                languageMode = lang,
+                requireWakeWord = requireWake,
+                wakeWord = wakeWord,
+                onCommandRecognized = { command ->
+                    GhostCompanionBus.updateTranscript(command)
+                    handleBackgroundSpokenCommand(
+                        cleanedCommand = command,
+                        modelName = cfg?.aiModel ?: "gemini-4-hydrogen",
+                        languageMode = lang,
+                        customUserName = customUserName,
+                        speakReply = cfg?.autoSpeakReplies ?: true
+                    )
                 },
                 onError = { err ->
                     GhostCompanionBus.updateState(CompanionOrbState.ERROR, "Voice error", err)
@@ -169,12 +259,17 @@ class GhostVoiceService : Service() {
         }
     }
 
-    private fun handleBackgroundSpokenCommand(spoken: String, modelName: String) {
-        val cleaned = stripWakeWordIfPresent(spoken, _activeWakeWord.value)
-        val parsed = GhostCommandInterpreter.parse(cleaned)
+    private fun handleBackgroundSpokenCommand(
+        cleanedCommand: String,
+        modelName: String,
+        languageMode: LanguageMode,
+        customUserName: String,
+        speakReply: Boolean
+    ) {
+        val parsed = GhostCommandInterpreter.parse(cleanedCommand)
         val pc = phoneControl
         if (parsed !is CommandIntent.GeneralAiQuery && pc != null) {
-            val localMsg = when (parsed) {
+            val rawMsg = when (parsed) {
                 is CommandIntent.VolumeUp -> pc.volumeUp().message
                 is CommandIntent.VolumeDown -> pc.volumeDown().message
                 is CommandIntent.Mute -> pc.muteVolume().message
@@ -189,51 +284,67 @@ class GhostVoiceService : Service() {
                 is CommandIntent.SearchYouTube -> pc.openYouTubeSearch(parsed.query).message
                 else -> "Open GHOST AI full assistant to complete this action."
             }
+            val includeName = nameThrottler.shouldIncludeName(customUserName)
+            val localMsg = GhostPersonaFormatter.personalizeCommandOutcome(rawMsg, customUserName, languageMode, includeName)
             GhostCompanionBus.updateReply(localMsg)
-            voiceEngine?.speak(localMsg)
-            if (voiceEngine?.isSpeaking?.value != true) {
-                GhostCompanionBus.updateState(CompanionOrbState.IDLE, localMsg)
+            if (speakReply) {
+                voiceEngine?.speak(localMsg)
+            } else {
+                voiceEngine?.notifyHandsFreeCycleCompleteWithoutSpeech()
             }
             return
         }
 
         val repo = aiRepo ?: return
         if (!repo.isOnline.value) {
-            val offlineMsg = "GHOST AI is offline. Local phone commands work, while Gemini chat requires internet."
+            val offlineMsg = GhostPersonaFormatter.personalizeCommandOutcome(
+                "GHOST AI is offline. Local phone commands work, while Gemini chat requires internet.",
+                customUserName,
+                languageMode,
+                nameThrottler.shouldIncludeName(customUserName)
+            )
             GhostCompanionBus.updateReply(offlineMsg)
-            GhostCompanionBus.updateState(CompanionOrbState.IDLE, offlineMsg)
-            voiceEngine?.speak(offlineMsg)
+            if (speakReply) {
+                voiceEngine?.speak(offlineMsg)
+            } else {
+                voiceEngine?.notifyHandsFreeCycleCompleteWithoutSpeech()
+            }
             return
         }
 
         serviceScope.launch {
-            GhostCompanionBus.updateState(CompanionOrbState.THINKING, "Thinking...")
+            GhostCompanionBus.updateState(CompanionOrbState.THINKING, "Processing...")
             try {
+                val langRule = when (languageMode) {
+                    LanguageMode.ENGLISH -> "Respond concisely in crisp English."
+                    LanguageMode.URDU -> "Respond concisely in natural Urdu (اردو script)."
+                    LanguageMode.ROMAN_URDU -> "Respond concisely in natural Roman Urdu (e.g., 'Ji ..., abhi karta hoon')."
+                }
+                val nameRule = GhostPersonaFormatter.buildCustomNameSystemRule(customUserName, languageMode)
                 var reply = ""
                 repo.streamTextPrompt(
                     modelName = modelName,
-                    systemPrompt = "You are GHOST AI Floating Companion. Give a concise, direct spoken answer.",
-                    prompt = cleaned
+                    systemPrompt = "You are GHOST AI, a calm, authoritative, natural male personal assistant. Give concise, emotionally natural spoken responses. $langRule\n$nameRule",
+                    prompt = cleanedCommand
                 ).collect { acc -> reply = acc }
+                if (customUserName.isNotBlank() && reply.contains(customUserName, ignoreCase = true)) {
+                    nameThrottler.recordExternalNamedReply()
+                }
                 GhostCompanionBus.updateReply(reply)
-                voiceEngine?.speak(reply)
+                if (speakReply && reply.isNotBlank()) {
+                    voiceEngine?.speak(reply)
+                } else {
+                    voiceEngine?.notifyHandsFreeCycleCompleteWithoutSpeech()
+                }
             } catch (e: Exception) {
                 GhostCompanionBus.updateState(
                     CompanionOrbState.ERROR,
                     status = "Gemini error",
-                    error = e.localizedMessage ?: "Failed to query Gemini AI."
+                    error = GhostAiRepository.formatFriendlyError(e)
                 )
+                voiceEngine?.notifyHandsFreeCycleCompleteWithoutSpeech()
             }
         }
-    }
-
-    private fun stripWakeWordIfPresent(text: String, wakeWord: String): String {
-        val trimmed = text.trim()
-        val ww = wakeWord.trim()
-        if (ww.isNotBlank() && trimmed.startsWith(ww, ignoreCase = true)) {
-            return trimmed.drop(ww.length).trim(' ', ',', ':').ifBlank { trimmed }
-        }
-        return trimmed
     }
 
     private fun acquireShortWakeLock() {
@@ -251,8 +362,8 @@ class GhostVoiceService : Service() {
 
     private fun stopHandsFree() {
         _isRunning.value = false
-        voiceEngine?.stopListening()
-        voiceEngine?.interruptSpeaking()
+        _isPaused.value = false
+        voiceEngine?.stopHandsFreeLoop()
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Exception) {
@@ -263,6 +374,7 @@ class GhostVoiceService : Service() {
 
     override fun onDestroy() {
         _isRunning.value = false
+        _isPaused.value = false
         serviceScope.cancel()
         voiceEngine?.release()
         try {
@@ -286,6 +398,15 @@ class GhostVoiceService : Service() {
         }
     }
 
+    private fun updateNotificationIfRunning() {
+        if (!_isRunning.value) return
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(NOTIFICATION_ID, buildNotification(_activeWakeWord.value))
+        } catch (_: Exception) {
+        }
+    }
+
     private fun buildNotification(wakeWord: String): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
@@ -304,22 +425,41 @@ class GhostVoiceService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val listenIntent = PendingIntent.getService(
+        val orbState = GhostCompanionBus.orbState.value
+        val paused = _isPaused.value || orbState == CompanionOrbState.PAUSED
+
+        val pauseOrResumeIntent = PendingIntent.getService(
             this,
-            103,
-            Intent(this, GhostVoiceService::class.java).apply { action = ACTION_TRIGGER_LISTEN },
+            104,
+            Intent(this, GhostVoiceService::class.java).apply {
+                action = if (paused) ACTION_RESUME else ACTION_PAUSE
+            },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+
+        val title = when (orbState) {
+            CompanionOrbState.LISTENING -> "GHOST Hands-Free Listening"
+            CompanionOrbState.PAUSED -> "GHOST Voice Paused"
+            CompanionOrbState.THINKING -> "GHOST Processing Command..."
+            CompanionOrbState.SPEAKING -> "GHOST Speaking..."
+            CompanionOrbState.ERROR -> "GHOST Voice Needs Attention"
+            CompanionOrbState.IDLE -> "GHOST Hands-Free Ready"
+        }
+
+        val subtitle = when {
+            paused -> "Microphone paused • Tap Resume or Stop"
+            else -> "Wake word: \"$wakeWord\" • Transparent mic mode"
+        }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_ghost_notification)
             .setLargeIcon(BitmapFactory.decodeResource(resources, R.drawable.ghost_official_logo))
             .setColor(0xFFFF173D.toInt())
-            .setContentTitle("GHOST Voice Active")
-            .setContentText("Wake word: \"$wakeWord\" • Tap to speak")
+            .setContentTitle(title)
+            .setContentText(subtitle)
             .setOngoing(true)
             .setContentIntent(openIntent)
-            .addAction(0, "Listen Now", listenIntent)
+            .addAction(0, if (paused) "Resume" else "Pause", pauseOrResumeIntent)
             .addAction(0, "Stop", stopIntent)
             .build()
     }
@@ -328,6 +468,9 @@ class GhostVoiceService : Service() {
         private const val CHANNEL_ID = "ghost_voice_service_channel"
         private const val NOTIFICATION_ID = 4001
         const val ACTION_START = "com.example.voice.START"
+        const val ACTION_FOREGROUND_KEEPALIVE = "com.example.voice.KEEPALIVE"
+        const val ACTION_PAUSE = "com.example.voice.PAUSE"
+        const val ACTION_RESUME = "com.example.voice.RESUME"
         const val ACTION_STOP = "com.example.voice.STOP"
         const val ACTION_TRIGGER_LISTEN = "com.example.voice.LISTEN"
         const val ACTION_COMPANION_LISTEN = "com.example.voice.COMPANION_LISTEN"
@@ -337,12 +480,33 @@ class GhostVoiceService : Service() {
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
+        private val _isPaused = MutableStateFlow(false)
+        val isPaused: StateFlow<Boolean> = _isPaused.asStateFlow()
+
         private val _activeWakeWord = MutableStateFlow("Hey Ghost")
         val activeWakeWord: StateFlow<String> = _activeWakeWord.asStateFlow()
 
-        fun start(context: Context, wakeWord: String) {
+        fun start(context: Context, wakeWord: String, keepAliveOnly: Boolean = false) {
             val intent = Intent(context, GhostVoiceService::class.java).apply {
-                action = ACTION_START
+                action = if (keepAliveOnly) ACTION_FOREGROUND_KEEPALIVE else ACTION_START
+                putExtra(EXTRA_WAKE_WORD, wakeWord)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun pause(context: Context) {
+            context.startService(Intent(context, GhostVoiceService::class.java).apply {
+                action = ACTION_PAUSE
+            })
+        }
+
+        fun resume(context: Context, wakeWord: String) {
+            val intent = Intent(context, GhostVoiceService::class.java).apply {
+                action = ACTION_RESUME
                 putExtra(EXTRA_WAKE_WORD, wakeWord)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

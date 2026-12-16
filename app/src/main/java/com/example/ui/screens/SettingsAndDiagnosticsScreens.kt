@@ -22,8 +22,12 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ai.AiEngineMode
+import com.example.ai.ApiConnectionState
+import com.example.ai.GhostPersonaFormatter
 import com.example.ai.SUPPORTED_GHOST_MODELS
 import com.example.auth.signOut
+import com.example.data.preferences.GhostCustomNameVault
 import com.example.data.preferences.LanguageMode
 import com.example.ui.components.*
 import com.example.ui.theme.*
@@ -38,6 +42,7 @@ import java.util.Locale
 fun SettingsScreen(
     viewModel: GhostViewModel,
     onBack: () -> Unit,
+    onOpenAiApiSettings: () -> Unit,
     onSignedOut: () -> Unit
 ) {
     val context = LocalContext.current
@@ -45,12 +50,16 @@ fun SettingsScreen(
     val credentialManager = remember(context) { CredentialManager.create(context) }
 
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val apiConfig by viewModel.geminiApiConfig.collectAsStateWithLifecycle()
     val backupResult by viewModel.backupVerification.collectAsStateWithLifecycle()
     val cloudSyncState by viewModel.cloudSyncState.collectAsStateWithLifecycle()
     val currentUser = Firebase.auth.currentUser
 
     var cityDraft by remember(settings.weatherCity) { mutableStateOf(settings.weatherCity) }
     var nicknameDraft by remember(settings.userNickname) { mutableStateOf(settings.userNickname) }
+    var isEditingCustomName by remember(settings.userNickname) { mutableStateOf(settings.userNickname.isBlank()) }
+    var customNameError by remember { mutableStateOf<String?>(null) }
+    var customNameSuccess by remember { mutableStateOf<String?>(null) }
     var assistantNameDraft by remember(settings.customAssistantName) { mutableStateOf(settings.customAssistantName) }
     var wakeWordDraft by remember(settings.wakeWord) { mutableStateOf(settings.wakeWord) }
     var showExportDialog by remember { mutableStateOf(false) }
@@ -184,6 +193,46 @@ fun SettingsScreen(
                 )
             }
 
+            GhostCard(accentBorder = true, onClick = onOpenAiApiSettings) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Icon(Icons.Outlined.Key, contentDescription = null, tint = GhostCrimsonBright)
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text("AI & API", style = MaterialTheme.typography.titleMedium, color = GhostWhite)
+                            Text(
+                                text = if (apiConfig.engineMode == AiEngineMode.PERSONAL_API_KEY && apiConfig.hasSavedKey) {
+                                    "Personal Key (${apiConfig.maskedKey}) • ${apiConfig.personalModelId}"
+                                } else {
+                                    apiConfig.engineMode.label
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = GhostSilver
+                            )
+                        }
+                    }
+                    StatusBadge(
+                        label = apiConfig.connectionState.badgeLabel,
+                        active = apiConfig.connectionState == ApiConnectionState.CONNECTED ||
+                            apiConfig.connectionState == ApiConnectionState.READY_KEYLESS,
+                        activeColor = GhostSuccess,
+                        inactiveColor = GhostWarning
+                    )
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                GhostPrimaryButton(
+                    text = "Configure Gemini API Key & Status",
+                    icon = Icons.Outlined.AutoAwesome,
+                    modifier = Modifier.fillMaxWidth(),
+                    testTag = "settings_open_ai_api_button",
+                    onClick = onOpenAiApiSettings
+                )
+            }
+
             GhostCard {
                 Text("AI Model & Language", style = MaterialTheme.typography.titleMedium, color = GhostWhite)
                 Spacer(modifier = Modifier.height(8.dp))
@@ -251,23 +300,196 @@ fun SettingsScreen(
                     )
             }
 
-            GhostCard {
-                Text("Personalization & Wake Word", style = MaterialTheme.typography.titleMedium, color = GhostWhite)
-                Spacer(modifier = Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = nicknameDraft,
-                    onValueChange = { nicknameDraft = it },
-                    label = { Text("Your Nickname (Personalized Greetings)") },
-                    placeholder = { Text("e.g., Ali, Commander") },
-                    modifier = Modifier.fillMaxWidth().testTag("settings_nickname_input"),
-                    singleLine = true,
-                    colors = ghostTextFieldColors(),
-                    trailingIcon = {
-                        TextButton(onClick = {
-                            viewModel.updateSettings { it.copy(userNickname = nicknameDraft.trim()) }
-                        }) { Text("Save", color = GhostCrimsonBright) }
+            GhostCard(accentBorder = true) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Personalization", style = MaterialTheme.typography.titleMedium, color = GhostWhite)
+                        Text(
+                            "What should Ghost AI call you?",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = GhostCrimsonBright
+                        )
                     }
+                    StatusBadge(
+                        label = if (settings.userNickname.isNotBlank()) "SET" else "DEFAULT",
+                        active = settings.userNickname.isNotBlank(),
+                        activeColor = GhostSuccess,
+                        inactiveColor = GhostSilver
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    "Enter any custom name or nickname. Ghost AI will naturally weave it into text chats, voice replies, and the floating companion across Urdu, Roman Urdu, and English without changing your Firebase account name or email.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = GhostSilver
                 )
+
+                val previewCandidate = if (isEditingCustomName) nicknameDraft else settings.userNickname
+                if (previewCandidate.trim().isNotBlank()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(GhostPureBlack, RoundedCornerShape(10.dp))
+                            .border(1.dp, GhostSurfaceBorder, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Column {
+                            Text(
+                                "Natural Preview (${settings.languageMode.label})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = GhostSilver
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                GhostPersonaFormatter.formatSamplePreview(previewCandidate, settings.languageMode),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = GhostWhite
+                            )
+                        }
+                    }
+                }
+
+                if (!customNameError.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    GhostErrorBanner(message = customNameError!!)
+                }
+                if (!customNameSuccess.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    GhostSuccessBanner(message = customNameSuccess!!)
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                if (isEditingCustomName || settings.userNickname.isBlank()) {
+                    OutlinedTextField(
+                        value = nicknameDraft,
+                        onValueChange = { input ->
+                            nicknameDraft = input.take(GhostCustomNameVault.MAX_NAME_LENGTH)
+                            customNameError = null
+                        },
+                        label = { Text("Custom Name or Nickname") },
+                        placeholder = { Text("e.g., Boss, Ali, Commander") },
+                        supportingText = {
+                            Text(
+                                "${nicknameDraft.trim().length}/${GhostCustomNameVault.MAX_NAME_LENGTH} characters",
+                                color = GhostSilver
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth().testTag("settings_custom_name_input"),
+                        singleLine = true,
+                        colors = ghostTextFieldColors()
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        GhostPrimaryButton(
+                            text = "Save",
+                            icon = Icons.Outlined.Check,
+                            modifier = Modifier.weight(1f),
+                            testTag = "settings_custom_name_save_btn",
+                            onClick = {
+                                val res = viewModel.saveCustomUserName(nicknameDraft)
+                                res.onSuccess { saved ->
+                                    nicknameDraft = saved
+                                    isEditingCustomName = false
+                                    customNameError = null
+                                    customNameSuccess = "Saved! Ghost AI will naturally call you \"$saved\"."
+                                }.onFailure { err ->
+                                    customNameSuccess = null
+                                    customNameError = err.localizedMessage ?: "Enter a valid custom name."
+                                }
+                            }
+                        )
+                        if (settings.userNickname.isNotBlank()) {
+                            GhostOutlinedButton(
+                                text = "Cancel",
+                                icon = Icons.Outlined.Close,
+                                modifier = Modifier.weight(0.75f).testTag("settings_custom_name_cancel_btn"),
+                                onClick = {
+                                    nicknameDraft = settings.userNickname
+                                    isEditingCustomName = false
+                                    customNameError = null
+                                }
+                            )
+                        }
+                    }
+                    if (settings.userNickname.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        GhostOutlinedButton(
+                            text = "Reset Custom Name",
+                            icon = Icons.Outlined.RestartAlt,
+                            modifier = Modifier.fillMaxWidth().testTag("settings_custom_name_reset_btn"),
+                            onClick = {
+                                viewModel.resetCustomUserName()
+                                nicknameDraft = ""
+                                isEditingCustomName = true
+                                customNameError = null
+                                customNameSuccess = "Custom name cleared. Using default greeting."
+                            }
+                        )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(GhostPureBlack, RoundedCornerShape(12.dp))
+                            .border(1.dp, GhostCrimson.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Currently calling you", style = MaterialTheme.typography.labelSmall, color = GhostSilver)
+                            Text(
+                                settings.userNickname,
+                                style = MaterialTheme.typography.titleLarge,
+                                color = GhostWhite
+                            )
+                        }
+                        Icon(Icons.Outlined.PersonOutline, contentDescription = null, tint = GhostCrimsonBright)
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        GhostPrimaryButton(
+                            text = "Edit",
+                            icon = Icons.Outlined.Edit,
+                            modifier = Modifier.weight(1f),
+                            testTag = "settings_custom_name_edit_btn",
+                            onClick = {
+                                nicknameDraft = settings.userNickname
+                                isEditingCustomName = true
+                                customNameError = null
+                                customNameSuccess = null
+                            }
+                        )
+                        GhostOutlinedButton(
+                            text = "Reset",
+                            icon = Icons.Outlined.RestartAlt,
+                            modifier = Modifier.weight(1f).testTag("settings_custom_name_reset_btn"),
+                            onClick = {
+                                viewModel.resetCustomUserName()
+                                nicknameDraft = ""
+                                isEditingCustomName = true
+                                customNameError = null
+                                customNameSuccess = "Custom name cleared. Using default greeting."
+                            }
+                        )
+                    }
+                }
+            }
+
+            GhostCard {
+                Text("Assistant Identity & Wake Word", style = MaterialTheme.typography.titleMedium, color = GhostWhite)
                 Spacer(modifier = Modifier.height(8.dp))
                 OutlinedTextField(
                     value = assistantNameDraft,
@@ -408,22 +630,23 @@ fun DiagnosticsScreen(
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val geminiDiag by viewModel.geminiDiagState.collectAsStateWithLifecycle()
     val geminiBusy by viewModel.geminiDiagBusy.collectAsStateWithLifecycle()
+    val apiConfig by viewModel.geminiApiConfig.collectAsStateWithLifecycle()
 
     val uid = Firebase.auth.currentUser?.uid ?: "Signed Out"
     val fmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
     val checklist = listOf(
         "1. App Foundation, Official Logo, Splash & M3 Theme" to "COMPLETE",
-        "2. Gemini AI (Firebase AI Logic + App Check + Multi-Session)" to "COMPLETE",
-        "3. Male-Only Ghost Voice, Wake Word & User Nickname" to "COMPLETE",
-        "4. Floating Companion Orb (Tap Panel, Drag Save, Hide Mode)" to "COMPLETE",
-        "5. Phone Control Engine + Web/YouTube Search (Online/Offline)" to "COMPLETE",
+        "2. Gemini AI (Firebase AI Logic + Encrypted Key Vault)" to "COMPLETE",
+        "3. Natural Male Voice TTS (Gemini Neural + Prosody Fallback)" to "COMPLETE",
+        "4. Animated AI Companion Orb & Responsive Back Overlay" to "COMPLETE",
+        "5. Hands-Free Continuous Voice & Wake-Word Service" to "COMPLETE",
         "6. Accessibility Automation Service & Numbered Badges" to "COMPLETE",
         "7. Consented Live Screen Vision (MediaProjection)" to "COMPLETE",
         "8. Camera Intelligence (CameraX Front/Rear + OCR/QR/VQA)" to "COMPLETE",
-        "9. Calls, Contacts, SMS, Notifications & WhatsApp Workflows" to "COMPLETE",
+        "9. Calls, Contacts, Composer SMS, Notifications & WhatsApp" to "COMPLETE",
         "10. Long-Term Memory, Notes, Tasks & Exact Reminders" to "COMPLETE",
-        "11. Categorized Permission Center (A-K) & Battery/OPPO Ops" to "COMPLETE",
+        "11. Least-Privilege Audited Permissions & Battery/OEM Ops" to "COMPLETE",
         "12. Workspaces, Macros, AES-256 Backup & Super Admin" to "COMPLETE"
     )
 
@@ -459,7 +682,15 @@ fun DiagnosticsScreen(
             GhostCard {
                 Text("Gemini AI & App Check Status", style = MaterialTheme.typography.titleMedium, color = GhostWhite)
                 Spacer(modifier = Modifier.height(6.dp))
-                DiagRow("Active AI Model", settings.aiModel, true)
+                DiagRow("AI Backend Mode", apiConfig.engineMode.label, true)
+                if (apiConfig.hasSavedKey) {
+                    DiagRow("Encrypted Key (Masked)", apiConfig.maskedKey, true)
+                }
+                DiagRow(
+                    "Active AI Model",
+                    if (apiConfig.engineMode == AiEngineMode.PERSONAL_API_KEY) apiConfig.personalModelId else settings.aiModel,
+                    true
+                )
                 DiagRow("Build / App Check Mode", if (com.example.BuildConfig.DEBUG) "DEBUG PROVIDER" else "RECAPTCHA ENTERPRISE", true)
                 Spacer(modifier = Modifier.height(8.dp))
                 GhostPrimaryButton(

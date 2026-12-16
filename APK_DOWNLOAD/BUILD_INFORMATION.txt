@@ -6,10 +6,10 @@ Package Name   : com.ghostai.assistant
 Version        : 1.0 (versionCode 1)
 Minimum SDK    : API 26 (Android 8.0+)
 Java / Gradle  : Java 17 / Gradle Wrapper
-Build Date     : 2026-12-16 15:35:50 UTC
+Build Date     : 2026-12-16 17:48:00 UTC
 APK File       : GHOST_AI_TEST_BUILD.apk
-APK Size       : 35037848 bytes
-APK SHA-256    : 63f63f40c7ceacc4cb166cf1d92bac09dce526f4a507d21466c55589882a3495
+APK Size       : 36006856 bytes
+APK SHA-256    : 30efcc2da3d47e0a90a564196c29cb208cd7e03d280e725a0d9c104eee3b3de5
 
 Signing Notice:
 TEST BUILD ONLY — Signed with Android Debug Certificate.
