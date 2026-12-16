@@ -82,6 +82,41 @@ jobs:
       - name: Make Gradle Wrapper Executable
         run: chmod +x ./gradlew
 
+      - name: Verify Firebase google-services.json Configuration
+        shell: bash
+        run: |
+          if [ ! -f app/google-services.json ] && [ -f google-services.json ]; then
+            echo "Found google-services.json at repository root; copying to app/google-services.json for Google Services plugin."
+            cp google-services.json app/google-services.json
+          fi
+          if [ ! -f app/google-services.json ]; then
+            echo "ERROR: app/google-services.json was not found."
+            echo "Upload your Firebase google-services.json to app/google-services.json in the repository."
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json, sys
+          with open("app/google-services.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+          clients = data.get("client", [])
+          matching = [
+              c for c in clients
+              if c.get("client_info", {}).get("android_client_info", {}).get("package_name") == "com.ghostai.assistant"
+          ]
+          if not matching:
+              print("ERROR: app/google-services.json does not contain a client entry for package 'com.ghostai.assistant'.", file=sys.stderr)
+              sys.exit(1)
+          web_clients = [
+              oc.get("client_id")
+              for oc in matching[0].get("oauth_client", [])
+              if oc.get("client_type") == 3 and oc.get("client_id")
+          ]
+          if not web_clients:
+              print("ERROR: app/google-services.json for 'com.ghostai.assistant' is missing an OAuth client with client_type 3 (Web client), so default_web_client_id cannot be generated.", file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified app/google-services.json for com.ghostai.assistant (Web client_type 3 present: {web_clients[0]}).")
+          PY
+
       - name: Determine Signing Mode & Build APK
         id: build
         env:
