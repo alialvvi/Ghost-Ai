@@ -117,6 +117,9 @@ jobs:
           print(f"Verified app/google-services.json for com.ghostai.assistant (Web client_type 3 present: {web_clients[0]}).")
           PY
 
+      - name: Run Automated Unit & Robolectric Tests
+        run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+
       - name: Determine Signing Mode & Build APK
         id: build
         env:

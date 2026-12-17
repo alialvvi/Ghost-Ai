@@ -2,28 +2,50 @@ package com.example
 
 import android.Manifest
 import android.content.Context
+import android.speech.SpeechRecognizer
 import androidx.test.core.app.ApplicationProvider
 import com.example.ai.AiEngineMode
 import com.example.ai.ApiConnectionState
 import com.example.ai.GeminiKeyStore
+import com.example.ai.GhostAiRepository
 import com.example.ai.GhostPersonaFormatter
 import com.example.ai.NaturalNameThrottler
 import com.example.automation.CommandIntent
 import com.example.automation.GhostCommandInterpreter
 import com.example.automation.PhoneControlEngine
+import com.example.automation.SettingsPanel
 import com.example.data.preferences.GhostCustomNameVault
+import com.example.data.preferences.GhostPreferencesRepository
 import com.example.data.preferences.LanguageMode
 import com.example.overlay.CompanionOrbState
 import com.example.overlay.GhostCompanionBus
 import com.example.permissions.GhostPermissionCatalog
 import com.example.permissions.PermissionCategory
+import com.example.ui.components.GhostBackgroundState
+import com.example.ui.components.resolveGhostBackgroundState
+import com.example.viewmodel.AiStreamState
 import com.example.voice.GhostNeuralTtsClient
 import com.example.voice.GhostVoiceEngine
+import com.example.voice.HandsFreeErrorDecision
+import com.example.voice.VoiceLoopState
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.sin
+import okhttp3.OkHttpClient
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.net.InetSocketAddress
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
@@ -301,5 +323,456 @@ class GhostMasterFeatureTests {
             includeNameNow = false
         )
         assertEquals("Volume increased.", replyPlain)
+    }
+
+    @Test
+    fun geminiRest_helloPrompt_returnsVerifiedResponseAndSendsExpectedPayload() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = GhostAiRepository(context)
+        repo.keyStore.saveApiKey("AIzaSyTestExampleKey9876543210wxyz", switchToPersonalMode = true)
+        repo.keyStore.setPersonalModelId("gemini-2.5-flash")
+
+        var capturedBody = ""
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/v1beta/models/gemini-2.5-flash:generateContent") { exchange ->
+            capturedBody = exchange.requestBody.bufferedReader().readText()
+            val responseJson = """
+                {"candidates":[{"content":{"parts":[{"text":"Hello Boss, GHOST AI is online and ready."}]}}]}
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, responseJson.size.toLong())
+            exchange.responseBody.use { it.write(responseJson) }
+        }
+        server.start()
+        try {
+            repo.restApiBaseUrl = "http://127.0.0.1:${server.address.port}"
+            val chunks = repo.streamChatReply(
+                modelName = "gemini-4-hydrogen",
+                languageMode = LanguageMode.ENGLISH,
+                memories = emptyList(),
+                history = emptyList(),
+                userPrompt = "hello"
+            ).toList()
+
+            assertEquals(listOf("Hello Boss, GHOST AI is online and ready."), chunks)
+            val parsedReq = JSONObject(capturedBody)
+            val sentText = parsedReq.getJSONArray("contents")
+                .getJSONObject(0)
+                .getJSONArray("parts")
+                .getJSONObject(0)
+                .getString("text")
+            assertEquals("hello", sentText)
+        } finally {
+            server.stop(0)
+            repo.keyStore.removeApiKey()
+        }
+    }
+
+    @Test
+    fun geminiRest_404InvalidModel_queriesOfficialModelsListAndAutoRecovers() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = GhostAiRepository(context)
+        val fakeKey = "AIzaSyTestExampleKey9876543210wxyz"
+        repo.keyStore.saveApiKey(fakeKey, switchToPersonalMode = true)
+        repo.keyStore.setPersonalModelId("gemini-invalid-999")
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/v1beta/models") { exchange ->
+            val path = exchange.requestURI.path
+            when {
+                exchange.requestMethod == "GET" -> {
+                    val modelsPayload = """
+                        {
+                          "models": [
+                            {
+                              "name": "models/text-embedding-004",
+                              "displayName": "Text Embedding",
+                              "supportedGenerationMethods": ["embedContent"]
+                            },
+                            {
+                              "name": "models/gemini-2.5-flash",
+                              "displayName": "Gemini 2.5 Flash",
+                              "description": "Fast adaptive multimodal model",
+                              "supportedGenerationMethods": ["generateContent"]
+                            },
+                            {
+                              "name": "models/gemini-2.5-flash-lite",
+                              "displayName": "Gemini 2.5 Flash-Lite",
+                              "description": "Low latency flash model",
+                              "supportedGenerationMethods": ["generateContent"]
+                            }
+                          ]
+                        }
+                    """.trimIndent().toByteArray(Charsets.UTF_8)
+                    exchange.responseHeaders.add("Content-Type", "application/json")
+                    exchange.sendResponseHeaders(200, modelsPayload.size.toLong())
+                    exchange.responseBody.use { it.write(modelsPayload) }
+                }
+                path.endsWith("/gemini-invalid-999:generateContent") -> {
+                    val err = """
+                        {"error":{"code":404,"message":"Selected Gemini model was not found on the endpoint."}}
+                    """.trimIndent().toByteArray(Charsets.UTF_8)
+                    exchange.sendResponseHeaders(404, err.size.toLong())
+                    exchange.responseBody.use { it.write(err) }
+                }
+                path.endsWith("/gemini-2.5-flash:generateContent") -> {
+                    val ok = """
+                        {"candidates":[{"content":{"parts":[{"text":"Auto-recovered onto gemini-2.5-flash."}]}}]}
+                    """.trimIndent().toByteArray(Charsets.UTF_8)
+                    exchange.responseHeaders.add("Content-Type", "application/json")
+                    exchange.sendResponseHeaders(200, ok.size.toLong())
+                    exchange.responseBody.use { it.write(ok) }
+                }
+                else -> exchange.sendResponseHeaders(404, -1)
+            }
+        }
+        server.start()
+        try {
+            repo.restApiBaseUrl = "http://127.0.0.1:${server.address.port}"
+            var recoveredModelName: String? = null
+            val contents = JSONArray().put(
+                JSONObject().put("role", "user").put(
+                    "parts",
+                    JSONArray().put(JSONObject().put("text", "hello"))
+                )
+            )
+
+            val reply = repo.executeDirectRestGenerate(
+                apiKey = fakeKey,
+                modelId = "gemini-invalid-999",
+                contents = contents,
+                systemInstructionText = null,
+                responseMimeType = null,
+                onModelRecovered = { recoveredModelName = it }
+            )
+
+            assertEquals("Auto-recovered onto gemini-2.5-flash.", reply)
+            assertEquals("gemini-2.5-flash", recoveredModelName)
+            assertEquals("gemini-2.5-flash", repo.keyStore.getPersonalModelId())
+            val catalog = repo.keyStore.verifiedPersonalModels.value.map { it.id }
+            assertEquals(listOf("gemini-2.5-flash", "gemini-2.5-flash-lite"), catalog)
+            assertFalse("Embedding model must be excluded", catalog.contains("text-embedding-004"))
+            assertTrue(repo.keyStore.uiState.value.modelsVerifiedFromApi)
+        } finally {
+            server.stop(0)
+            repo.keyStore.removeApiKey()
+        }
+    }
+
+    @Test
+    fun geminiRest_timeout_performsBoundedRetriesAndFormatsFriendlyTimeoutError() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = GhostAiRepository(context)
+        val attempts = AtomicInteger(0)
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/v1beta/models/gemini-2.5-flash:generateContent") { exchange ->
+            attempts.incrementAndGet()
+            try {
+                Thread.sleep(450L)
+            } catch (_: InterruptedException) {
+            }
+            val body = "{}".toByteArray(Charsets.UTF_8)
+            exchange.sendResponseHeaders(504, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        server.start()
+        repo.customHttpClient = OkHttpClient.Builder()
+            .connectTimeout(150, TimeUnit.MILLISECONDS)
+            .readTimeout(150, TimeUnit.MILLISECONDS)
+            .callTimeout(200, TimeUnit.MILLISECONDS)
+            .build()
+
+        try {
+            repo.restApiBaseUrl = "http://127.0.0.1:${server.address.port}"
+            val contents = JSONArray().put(
+                JSONObject().put("role", "user").put(
+                    "parts",
+                    JSONArray().put(JSONObject().put("text", "hello"))
+                )
+            )
+            var thrown: Exception? = null
+            try {
+                repo.executeDirectRestGenerate(
+                    apiKey = "AIzaSyTestExampleKey9876543210wxyz",
+                    modelId = "gemini-2.5-flash",
+                    contents = contents,
+                    systemInstructionText = null,
+                    responseMimeType = null
+                )
+            } catch (e: Exception) {
+                thrown = e
+            }
+
+            assertNotNull("Expected timeout failure", thrown)
+            assertEquals("Expected exactly 3 bounded attempts", 3, attempts.get())
+            val friendly = GhostAiRepository.formatFriendlyError(thrown!!)
+            assertTrue("Friendly message should explain timeout: $friendly", friendly.contains("timed out", ignoreCase = true))
+        } finally {
+            server.stop(0)
+            repo.customHttpClient = null
+        }
+    }
+
+    @Test
+    fun voiceEngine_antiRingingStateMachine_pauseStopAndNoDuplicateSpeechWorkCorrectly() {
+        // Pure decision table: silence loops stop after MAX_CONSECUTIVE_SILENT_TURNS
+        assertEquals(
+            HandsFreeErrorDecision.REARM_AFTER_BACKOFF,
+            GhostVoiceEngine.resolveRecognizerErrorDecision(
+                errorCode = SpeechRecognizer.ERROR_NO_MATCH,
+                isHandsFreeActive = true,
+                isHandsFreePaused = false,
+                consecutiveSilentTurnsAfterError = 1,
+                languageMode = LanguageMode.ENGLISH,
+                localeFallbackAlreadyUsed = false
+            )
+        )
+        assertEquals(
+            HandsFreeErrorDecision.PAUSE_AFTER_SILENCE,
+            GhostVoiceEngine.resolveRecognizerErrorDecision(
+                errorCode = SpeechRecognizer.ERROR_NO_MATCH,
+                isHandsFreeActive = true,
+                isHandsFreePaused = false,
+                consecutiveSilentTurnsAfterError = 2,
+                languageMode = LanguageMode.ENGLISH,
+                localeFallbackAlreadyUsed = false
+            )
+        )
+        // Urdu language pack unavailable falls back gracefully instead of looping/failing
+        assertEquals(
+            HandsFreeErrorDecision.RETRY_FALLBACK_LOCALE,
+            GhostVoiceEngine.resolveRecognizerErrorDecision(
+                errorCode = SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+                isHandsFreeActive = true,
+                isHandsFreePaused = false,
+                consecutiveSilentTurnsAfterError = 0,
+                languageMode = LanguageMode.URDU,
+                localeFallbackAlreadyUsed = false
+            )
+        )
+
+        // Half-duplex guard: mic MUST NOT re-arm during speech or Gemini processing
+        assertFalse(
+            GhostVoiceEngine.canArmRecognizer(
+                isHandsFreeActive = true,
+                isHandsFreePaused = false,
+                isSpeaking = true,
+                isPreparingSpeech = false,
+                isProcessingResponse = false,
+                isListening = false
+            )
+        )
+        assertFalse(
+            GhostVoiceEngine.canArmRecognizer(
+                isHandsFreeActive = true,
+                isHandsFreePaused = false,
+                isSpeaking = false,
+                isPreparingSpeech = true,
+                isProcessingResponse = false,
+                isListening = false
+            )
+        )
+        assertFalse(
+            GhostVoiceEngine.canArmRecognizer(
+                isHandsFreeActive = true,
+                isHandsFreePaused = false,
+                isSpeaking = false,
+                isPreparingSpeech = false,
+                isProcessingResponse = true,
+                isListening = false
+            )
+        )
+        assertTrue(
+            GhostVoiceEngine.canArmRecognizer(
+                isHandsFreeActive = true,
+                isHandsFreePaused = false,
+                isSpeaking = false,
+                isPreparingSpeech = false,
+                isProcessingResponse = false,
+                isListening = false
+            )
+        )
+
+        // Stateful VoiceEngine pause, stop, and anti-ringing silence transition
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val engine = GhostVoiceEngine(context).apply {
+            speechAvailabilityOverride = true
+        }
+        engine.startHandsFreeLoop(
+            languageMode = LanguageMode.ENGLISH,
+            requireWakeWord = false,
+            wakeWord = "Hey Ghost",
+            onCommandRecognized = {}
+        )
+        assertTrue(engine.isHandsFreeActive.value)
+
+        // First silent turn requests rearm, second consecutive silent turn automatically pauses (stops ringing)
+        engine.simulateRecognizerErrorForTest(SpeechRecognizer.ERROR_NO_MATCH)
+        assertFalse(engine.isHandsFreePaused.value)
+        engine.simulateRecognizerErrorForTest(SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+        assertTrue("Second silent turn must pause instead of ringing forever", engine.isHandsFreePaused.value)
+        assertEquals(VoiceLoopState.PAUSED, engine.voiceLoopState.value)
+
+        // Pause & Stop cleanly terminate
+        engine.resumeHandsFree()
+        assertFalse(engine.isHandsFreePaused.value)
+        engine.pauseHandsFree()
+        assertTrue(engine.isHandsFreePaused.value)
+        assertEquals(VoiceLoopState.PAUSED, engine.voiceLoopState.value)
+
+        // Speaking isolates recognizer cleanly
+        engine.applyVoiceConfiguration(LanguageMode.ENGLISH, 0.74f, 0.94f, "", "Charon", enableNeuralVoice = false)
+        engine.speak("Hello Boss, Ghost AI is ready.")
+        assertTrue(engine.isSpeaking.value)
+        assertFalse(engine.isListening.value)
+
+        engine.stopHandsFreeLoop()
+        assertFalse(engine.isHandsFreeActive.value)
+        assertFalse(engine.isListening.value)
+        assertFalse(engine.isSpeaking.value)
+        assertEquals(VoiceLoopState.IDLE, engine.voiceLoopState.value)
+
+        engine.release()
+    }
+
+    @Test
+    fun commandInterpreter_andOutcomes_handleAliasesAndFailuresHonestly() {
+        assertTrue(GhostCommandInterpreter.parse("dial") is CommandIntent.OpenDialer)
+        assertTrue(GhostCommandInterpreter.parse("open dialer") is CommandIntent.OpenDialer)
+        assertEquals(
+            CommandIntent.OpenSettings(SettingsPanel.MAIN_SETTINGS),
+            GhostCommandInterpreter.parse("open settings")
+        )
+        assertEquals(
+            CommandIntent.OpenSettings(SettingsPanel.WIFI),
+            GhostCommandInterpreter.parse("wifi on")
+        )
+        assertEquals(
+            CommandIntent.OpenSettings(SettingsPanel.BLUETOOTH),
+            GhostCommandInterpreter.parse("bluetooth settings")
+        )
+        assertEquals(
+            CommandIntent.SetBrightness(85),
+            GhostCommandInterpreter.parse("increase brightness")
+        )
+        assertTrue(
+            GhostCommandInterpreter.parse("do something completely unsupported xyz") is CommandIntent.GeneralAiQuery
+        )
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val pc = PhoneControlEngine(context)
+        val missingApp = pc.openAppByNameOrPackage("NonExistentGhostPackage9876")
+        assertFalse("Missing app must report failure honestly", missingApp.success)
+        assertTrue(missingApp.message.contains("Could not find", ignoreCase = true))
+    }
+
+    @Test
+    fun speakerPreference_andPlaybackStopControls_persistAndInterruptImmediately() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = GhostPreferencesRepository(context)
+        repo.resetDefaults()
+
+        // Default must automatically speak AI replies
+        assertTrue(repo.settingsFlow.first().autoSpeakReplies)
+
+        // Switching Speaker OFF persists across observations
+        repo.updateSettings { it.copy(autoSpeakReplies = false, micMuted = true) }
+        val reloadedOff = repo.settingsFlow.first()
+        assertFalse(reloadedOff.autoSpeakReplies)
+        assertTrue(reloadedOff.micMuted)
+
+        // Switching Speaker ON persists
+        repo.updateSettings { it.copy(autoSpeakReplies = true, micMuted = false) }
+        val reloadedOn = repo.settingsFlow.first()
+        assertTrue(reloadedOn.autoSpeakReplies)
+        assertFalse(reloadedOn.micMuted)
+
+        // Verify Stop / Mute / Speaker OFF immediately interrupts active speech
+        val engine = GhostVoiceEngine(context).apply {
+            speechAvailabilityOverride = true
+        }
+        engine.applyVoiceConfiguration(LanguageMode.ENGLISH, 0.74f, 0.94f, "", "Charon", enableNeuralVoice = false)
+        engine.speak("Testing automatic speaker playback interruption.")
+        assertTrue(engine.isSpeaking.value)
+
+        engine.interruptSpeaking()
+        assertFalse("Speaker playback must stop immediately when interrupted", engine.isSpeaking.value)
+
+        engine.startHandsFreeLoop(
+            languageMode = LanguageMode.ENGLISH,
+            requireWakeWord = false,
+            wakeWord = "Hey Ghost",
+            onCommandRecognized = {}
+        )
+        engine.speak("Second speech phrase before Stop button.")
+        assertTrue(engine.isSpeaking.value)
+        engine.stopHandsFreeLoop()
+        assertFalse("Stop must terminate speaking immediately", engine.isSpeaking.value)
+        assertFalse("Stop must terminate hands-free listening", engine.isHandsFreeActive.value)
+        assertEquals(VoiceLoopState.IDLE, engine.voiceLoopState.value)
+
+        engine.release()
+    }
+
+    @Test
+    fun pcmAudioMetering_respondsProportionallyToLoudnessAndResetsToZeroOnSilence() {
+        fun buildPcmTone(amplitude: Int): ByteArray {
+            val samples = 512
+            val bb = ByteBuffer.allocate(samples * 2).order(ByteOrder.LITTLE_ENDIAN)
+            for (i in 0 until samples) {
+                val sample = (amplitude * sin(2.0 * Math.PI * 240.0 * i / 24000.0)).toInt().toShort()
+                bb.putShort(sample)
+            }
+            return bb.array()
+        }
+
+        val silence = ByteArray(1024)
+        val (silentRms, silentBands) = GhostNeuralTtsClient.computePcmMetrics(silence, 0, silence.size, 12)
+        assertEquals(0f, silentRms, 0.001f)
+        assertTrue(silentBands.all { it == 0f })
+
+        val softTone = buildPcmTone(1600)
+        val loudTone = buildPcmTone(18000)
+        val (softRms, softBands) = GhostNeuralTtsClient.computePcmMetrics(softTone, 0, softTone.size, 12)
+        val (loudRms, loudBands) = GhostNeuralTtsClient.computePcmMetrics(loudTone, 0, loudTone.size, 12)
+
+        assertTrue("Soft speech RMS must be non-zero", softRms > 0.05f)
+        assertTrue("Loud speech ($loudRms) must produce noticeably stronger animation level than soft ($softRms)", loudRms > softRms + 0.25f)
+        assertEquals(12, loudBands.size)
+        assertTrue("Loud spectrum peak (${loudBands.max()}) must exceed soft peak (${softBands.max()})", loudBands.max() > softBands.max())
+    }
+
+    @Test
+    fun backgroundStateResolver_transitionsAcrossAllSixStatesAndResumesListening() {
+        assertEquals(
+            GhostBackgroundState.IDLE,
+            resolveGhostBackgroundState(VoiceLoopState.IDLE, isSpeaking = false, isListening = false, isHandsFreePaused = false, streamState = AiStreamState.Idle, voiceError = null)
+        )
+        assertEquals(
+            GhostBackgroundState.LISTENING,
+            resolveGhostBackgroundState(VoiceLoopState.LISTENING, isSpeaking = false, isListening = true, isHandsFreePaused = false, streamState = AiStreamState.Idle, voiceError = null)
+        )
+        assertEquals(
+            GhostBackgroundState.THINKING,
+            resolveGhostBackgroundState(VoiceLoopState.PROCESSING, isSpeaking = false, isListening = false, isHandsFreePaused = false, streamState = AiStreamState.Loading, voiceError = null)
+        )
+        assertEquals(
+            GhostBackgroundState.SPEAKING,
+            resolveGhostBackgroundState(VoiceLoopState.SPEAKING, isSpeaking = true, isListening = false, isHandsFreePaused = false, streamState = AiStreamState.Idle, voiceError = null)
+        )
+        assertEquals(
+            GhostBackgroundState.PAUSED,
+            resolveGhostBackgroundState(VoiceLoopState.PAUSED, isSpeaking = false, isListening = false, isHandsFreePaused = true, streamState = AiStreamState.Idle, voiceError = null)
+        )
+        assertEquals(
+            GhostBackgroundState.ERROR,
+            resolveGhostBackgroundState(VoiceLoopState.ERROR, isSpeaking = false, isListening = false, isHandsFreePaused = false, streamState = AiStreamState.Error("Timeout"), voiceError = "Mic error")
+        )
+        // Automatically transitions back to LISTENING when hands-free resumes after TTS finishes
+        assertEquals(
+            GhostBackgroundState.LISTENING,
+            resolveGhostBackgroundState(VoiceLoopState.LISTENING, isSpeaking = false, isListening = true, isHandsFreePaused = false, streamState = AiStreamState.Idle, voiceError = null)
+        )
     }
 }

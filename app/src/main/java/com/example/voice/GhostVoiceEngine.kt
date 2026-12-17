@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Bundle
+import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -14,6 +15,7 @@ import android.speech.tts.Voice
 import android.util.Log
 import com.example.ai.GeminiKeyStore
 import com.example.data.preferences.LanguageMode
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -24,8 +26,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 private const val TAG = "GhostVoiceEngine"
 
@@ -41,6 +46,14 @@ enum class VoiceLoopState(val label: String) {
 enum class TtsBackendMode(val label: String, val isNeural: Boolean) {
     GEMINI_NEURAL("Gemini Neural Male Voice", true),
     ANDROID_FALLBACK("On-Device Android TTS (Fallback)", false)
+}
+
+internal enum class HandsFreeErrorDecision {
+    REARM_AFTER_BACKOFF,
+    PAUSE_AFTER_SILENCE,
+    RETRY_FALLBACK_LOCALE,
+    STOP_ON_FATAL_ERROR,
+    IDLE_SINGLE_TURN
 }
 
 data class MaleVoiceOption(
@@ -71,7 +84,40 @@ class GhostVoiceEngine(
     private var speechRecognizer: SpeechRecognizer? = null
 
     private var neuralSpeakJob: Job? = null
+    private var androidSpeakJob: Job? = null
     private var handsFreeRearmJob: Job? = null
+    private var ttsTimeoutJob: Job? = null
+    private val pendingSynthUtterances = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+
+    @Volatile
+    private var activeTurnToken: Long = 0L
+
+    @Volatile
+    private var isPreparingSpeech: Boolean = false
+
+    @Volatile
+    private var isProcessingResponse: Boolean = false
+
+    @Volatile
+    private var pendingSpeechAfterTtsInit: String? = null
+
+    @Volatile
+    private var consecutiveSilentTurns: Int = 0
+
+    @Volatile
+    private var consecutiveWakeMisses: Int = 0
+
+    @Volatile
+    private var urduLocaleFallbackUsed: Boolean = false
+
+    @Volatile
+    private var lastSpokenText: String = ""
+
+    @Volatile
+    private var lastSpokenAtMs: Long = 0L
+
+    @Volatile
+    internal var speechAvailabilityOverride: Boolean? = null
 
     private val _ttsReady = MutableStateFlow(false)
     val ttsReady: StateFlow<Boolean> = _ttsReady.asStateFlow()
@@ -93,6 +139,9 @@ class GhostVoiceEngine(
 
     private val _rmsDb = MutableStateFlow(0f)
     val rmsDb: StateFlow<Float> = _rmsDb.asStateFlow()
+
+    private val _audioSpectrum = MutableStateFlow(GhostNeuralTtsClient.ZERO_SPECTRUM)
+    val audioSpectrum: StateFlow<List<Float>> = _audioSpectrum.asStateFlow()
 
     private val _partialTranscript = MutableStateFlow("")
     val partialTranscript: StateFlow<String> = _partialTranscript.asStateFlow()
@@ -138,20 +187,47 @@ class GhostVoiceEngine(
                 _ttsReady.value = true
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
+                        if (utteranceId != null && utteranceId.startsWith("SYNTH_")) return
                         _isSpeaking.value = true
+                        isPreparingSpeech = false
                         _voiceLoopState.value = VoiceLoopState.SPEAKING
                     }
 
+                    override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
+                        if (utteranceId != null && utteranceId.startsWith("SYNTH_")) return
+                        val spanFactor = ((end - start).coerceIn(1, 14) / 14f)
+                        val level = (0.34f + spanFactor * 0.42f).coerceIn(0.25f, 0.88f)
+                        _rmsDb.value = level
+                        _audioSpectrum.value = deriveSpectrumFromScalar(level, phaseSeed = frame)
+                    }
+
+                    override fun onAudioAvailable(utteranceId: String?, audio: ByteArray?) {
+                        if (utteranceId != null && utteranceId.startsWith("SYNTH_")) return
+                        if (audio != null && audio.size >= 2) {
+                            val (rms, bands) = GhostNeuralTtsClient.computePcmMetrics(audio, 0, audio.size, 12)
+                            _rmsDb.value = rms
+                            _audioSpectrum.value = bands
+                        }
+                    }
+
                     override fun onDone(utteranceId: String?) {
+                        if (utteranceId != null) {
+                            pendingSynthUtterances.remove(utteranceId)?.complete(true)
+                            if (utteranceId.startsWith("SYNTH_")) return
+                        }
                         if (utteranceId == null || utteranceId.endsWith("_FINAL")) {
-                            onSpeechCompleted()
+                            mainScope.launch { onSpeechCompleted() }
                         }
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
+                        if (utteranceId != null) {
+                            pendingSynthUtterances.remove(utteranceId)?.complete(false)
+                            if (utteranceId.startsWith("SYNTH_")) return
+                        }
                         if (utteranceId == null || utteranceId.endsWith("_FINAL")) {
-                            onSpeechCompleted()
+                            mainScope.launch { onSpeechCompleted() }
                         }
                     }
                 })
@@ -164,25 +240,47 @@ class GhostVoiceEngine(
                     geminiVoiceName = geminiNeuralVoiceName,
                     enableNeuralVoice = neuralVoiceEnabled
                 )
+                val queued = pendingSpeechAfterTtsInit
+                pendingSpeechAfterTtsInit = null
+                if (!queued.isNullOrBlank()) {
+                    speakWithAndroidTtsProsody(queued, interruptPrevious = true)
+                }
             } else {
+                _ttsReady.value = false
+                pendingSpeechAfterTtsInit = null
                 _voiceError.value = "Android Text-to-Speech engine unavailable on this device."
                 Log.e(TAG, "TTS init failed with status=$status")
+                onSpeechCompleted()
             }
         }
     }
 
     private fun onSpeechCompleted() {
+        ttsTimeoutJob?.cancel()
+        ttsTimeoutJob = null
+        isPreparingSpeech = false
         _isSpeaking.value = false
         _rmsDb.value = 0f
-        if (_isHandsFreeActive.value && !_isHandsFreePaused.value) {
-            scheduleHandsFreeRearm(delayMs = 600L)
-        } else if (!_isListening.value) {
+        _audioSpectrum.value = GhostNeuralTtsClient.ZERO_SPECTRUM
+        if (canArmRecognizer(
+                isHandsFreeActive = _isHandsFreeActive.value,
+                isHandsFreePaused = _isHandsFreePaused.value,
+                isSpeaking = false,
+                isPreparingSpeech = false,
+                isProcessingResponse = isProcessingResponse,
+                isListening = _isListening.value
+            )
+        ) {
+            scheduleHandsFreeRearm(delayMs = 850L)
+        } else if (!_isListening.value && !isProcessingResponse) {
             _voiceLoopState.value = if (_isHandsFreePaused.value) VoiceLoopState.PAUSED else VoiceLoopState.IDLE
         }
     }
 
     fun markProcessing() {
-        if (!_isListening.value && !_isSpeaking.value) {
+        isProcessingResponse = true
+        handsFreeRearmJob?.cancel()
+        if (!_isListening.value && !_isSpeaking.value && !isPreparingSpeech) {
             _voiceLoopState.value = VoiceLoopState.PROCESSING
         }
     }
@@ -294,19 +392,36 @@ class GhostVoiceEngine(
 
     fun speak(text: String, interruptPrevious: Boolean = true) {
         val clean = sanitizeTextForSpeech(text)
-        if (clean.isEmpty()) return
+        if (clean.isEmpty()) {
+            notifyHandsFreeCycleCompleteWithoutSpeech()
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        if (clean == lastSpokenText && (now - lastSpokenAtMs) < 2500L && (_isSpeaking.value || isPreparingSpeech || (now - lastSpokenAtMs) < 1500L)) {
+            Log.d(TAG, "Skipped duplicate spoken reply within dedup window.")
+            if (!_isSpeaking.value && !isPreparingSpeech) {
+                notifyHandsFreeCycleCompleteWithoutSpeech()
+            }
+            return
+        }
+        lastSpokenText = clean
+        lastSpokenAtMs = now
+        isProcessingResponse = false
 
         if (interruptPrevious) {
-            interruptSpeaking()
+            interruptSpeakingInternal(rearmHandsFreeAfter = false)
         }
 
-        // Stop active recognition briefly so GHOST never transcribes its own output
-        if (_isListening.value) {
-            stopRecognizerInternal(keepHandsFreeActive = true)
-        }
+        // Stop recognition immediately and block any re-arm before audio synthesis or playback starts
+        isPreparingSpeech = true
+        _isSpeaking.value = true
+        handsFreeRearmJob?.cancel()
+        activeTurnToken++
+        stopRecognizerInternal(keepHandsFreeActive = true)
 
         if (neuralVoiceEnabled && hasActiveNetwork()) {
-            _voiceLoopState.value = VoiceLoopState.PROCESSING
+            _voiceLoopState.value = VoiceLoopState.SPEAKING
             neuralSpeakJob = ioScope.launch {
                 val res = neuralTts.synthesizeAndPlay(
                     text = clean.take(1800),
@@ -315,6 +430,7 @@ class GhostVoiceEngine(
                     speechRate = currentRate,
                     onStart = {
                         mainScope.launch {
+                            isPreparingSpeech = false
                             _ttsBackendMode.value = TtsBackendMode.GEMINI_NEURAL
                             _ttsStatusDetail.value = "Speaking with Gemini Neural Male Voice ($geminiNeuralVoiceName)."
                             _isSpeaking.value = true
@@ -323,6 +439,9 @@ class GhostVoiceEngine(
                     },
                     onAmplitude = { amp ->
                         _rmsDb.value = amp
+                    },
+                    onSpectrum = { bands ->
+                        _audioSpectrum.value = bands
                     },
                     onComplete = {
                         mainScope.launch {
@@ -346,27 +465,119 @@ class GhostVoiceEngine(
 
         _ttsBackendMode.value = TtsBackendMode.ANDROID_FALLBACK
         _ttsStatusDetail.value = if (!neuralVoiceEnabled) {
-            "On-device Android TTS active (prosody-paced fallback)."
+            "On-device Android TTS active (prosody-paced audio-reactive playback)."
         } else {
-            "Offline — using on-device Android TTS fallback (standard Android TTS lacks neural emotion)."
+            "Offline — using on-device Android TTS fallback (audio-reactive prosody)."
         }
         speakWithAndroidTtsProsody(clean, interruptPrevious)
     }
 
     private fun speakWithAndroidTtsProsody(clean: String, interruptPrevious: Boolean) {
-        val engine = tts ?: return
-        if (!_ttsReady.value) return
+        val engine = tts
+        if (engine == null) {
+            onSpeechCompleted()
+            return
+        }
+        if (!_ttsReady.value) {
+            pendingSpeechAfterTtsInit = clean
+            _isSpeaking.value = true
+            isPreparingSpeech = true
+            _voiceLoopState.value = VoiceLoopState.SPEAKING
+            ttsTimeoutJob?.cancel()
+            ttsTimeoutJob = mainScope.launch {
+                delay(3500L)
+                if (!_ttsReady.value && pendingSpeechAfterTtsInit != null) {
+                    pendingSpeechAfterTtsInit = null
+                    Log.w(TAG, "Android TTS init timed out; releasing speaking lock cleanly.")
+                    onSpeechCompleted()
+                }
+            }
+            return
+        }
 
         val chunks = segmentForProsody(clean.take(3600))
-        if (chunks.isEmpty()) return
+        if (chunks.isEmpty()) {
+            onSpeechCompleted()
+            return
+        }
 
         if (interruptPrevious) {
+            androidSpeakJob?.cancel()
+            neuralTts.stopPlayback()
             engine.stop()
         }
 
+        isPreparingSpeech = false
         _isSpeaking.value = true
         _voiceLoopState.value = VoiceLoopState.SPEAKING
 
+        androidSpeakJob = ioScope.launch {
+            var completedViaSynth = true
+            for ((idx, chunk) in chunks.withIndex()) {
+                if (! _isSpeaking.value) {
+                    completedViaSynth = false
+                    break
+                }
+                val pitch = (currentPitch * chunk.pitchMultiplier).coerceIn(0.55f, 0.90f)
+                val rate = (currentRate * chunk.rateMultiplier).coerceIn(0.70f, 1.30f)
+                val synthFile = File(appContext.cacheDir, "ghost_tts_${UUID.randomUUID()}.wav")
+                val uttId = "SYNTH_${UUID.randomUUID()}"
+                val doneSignal = CompletableDeferred<Boolean>()
+                pendingSynthUtterances[uttId] = doneSignal
+                try {
+                    engine.setPitch(pitch)
+                    engine.setSpeechRate(rate)
+                    val code = engine.synthesizeToFile(chunk.text, null, synthFile, uttId)
+                    if (code != TextToSpeech.SUCCESS) {
+                        pendingSynthUtterances.remove(uttId)
+                        completedViaSynth = false
+                        break
+                    }
+                    val ok = withTimeoutOrNull(2800L) { doneSignal.await() } ?: false
+                    if (!ok || !synthFile.exists() || synthFile.length() <= 44L) {
+                        completedViaSynth = false
+                        break
+                    }
+                    val rawBytes = synthFile.readBytes()
+                    val (pcm, sampleRate) = GhostNeuralTtsClient.normalizeAudioToPcm16(rawBytes, "audio/wav")
+                    neuralTts.playPcm16MonoBlocking(
+                        pcmBytes = pcm,
+                        sampleRateHz = sampleRate,
+                        onAmplitude = { _rmsDb.value = it },
+                        onSpectrum = { _audioSpectrum.value = it }
+                    )
+                    if (chunk.pauseAfterMs > 0L && idx < chunks.lastIndex && _isSpeaking.value) {
+                        _rmsDb.value = 0f
+                        _audioSpectrum.value = GhostNeuralTtsClient.ZERO_SPECTRUM
+                        delay(chunk.pauseAfterMs)
+                    }
+                } catch (_: Exception) {
+                    completedViaSynth = false
+                    break
+                } finally {
+                    pendingSynthUtterances.remove(uttId)
+                    runCatching { synthFile.delete() }
+                }
+            }
+
+            if (completedViaSynth) {
+                mainScope.launch { onSpeechCompleted() }
+            } else if (_isSpeaking.value) {
+                // Direct fallback to TextToSpeech.speak driven by onRangeStart / onAudioAvailable
+                mainScope.launch {
+                    speakViaDirectSystemTts(engine, chunks, interruptPrevious = true)
+                }
+            }
+        }
+    }
+
+    private fun speakViaDirectSystemTts(
+        engine: TextToSpeech,
+        chunks: List<ProsodyChunk>,
+        interruptPrevious: Boolean
+    ) {
+        if (interruptPrevious) engine.stop()
+        var enqueuedOk = true
         chunks.forEachIndexed { idx, chunk ->
             val isLast = idx == chunks.lastIndex
             val queueMode = if (idx == 0 && interruptPrevious) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
@@ -379,29 +590,57 @@ class GhostVoiceEngine(
             } else {
                 UUID.randomUUID().toString()
             }
-            engine.speak(chunk.text, queueMode, null, uttId)
+            val code = engine.speak(chunk.text, queueMode, null, uttId)
+            if (code == TextToSpeech.ERROR) {
+                enqueuedOk = false
+            }
 
             if (chunk.pauseAfterMs > 0L) {
                 val pauseId = if (isLast) "${UUID.randomUUID()}_FINAL" else UUID.randomUUID().toString()
                 engine.playSilentUtterance(chunk.pauseAfterMs, TextToSpeech.QUEUE_ADD, pauseId)
             }
         }
+        if (!enqueuedOk) {
+            onSpeechCompleted()
+        }
     }
 
     fun interruptSpeaking() {
+        interruptSpeakingInternal(rearmHandsFreeAfter = true)
+    }
+
+    private fun interruptSpeakingInternal(rearmHandsFreeAfter: Boolean) {
+        ttsTimeoutJob?.cancel()
+        ttsTimeoutJob = null
+        pendingSpeechAfterTtsInit = null
         neuralSpeakJob?.cancel()
         neuralSpeakJob = null
+        androidSpeakJob?.cancel()
+        androidSpeakJob = null
+        pendingSynthUtterances.values.forEach { it.complete(false) }
+        pendingSynthUtterances.clear()
         neuralTts.stopPlayback()
         try {
             tts?.stop()
         } catch (e: Exception) {
             Log.w(TAG, "Error stopping TTS: ${e.message}")
         } finally {
+            isPreparingSpeech = false
             _isSpeaking.value = false
             _rmsDb.value = 0f
-            if (_isHandsFreeActive.value && !_isHandsFreePaused.value) {
-                scheduleHandsFreeRearm(450L)
-            } else if (!_isListening.value) {
+            _audioSpectrum.value = GhostNeuralTtsClient.ZERO_SPECTRUM
+            if (rearmHandsFreeAfter &&
+                canArmRecognizer(
+                    isHandsFreeActive = _isHandsFreeActive.value,
+                    isHandsFreePaused = _isHandsFreePaused.value,
+                    isSpeaking = false,
+                    isPreparingSpeech = false,
+                    isProcessingResponse = isProcessingResponse,
+                    isListening = _isListening.value
+                )
+            ) {
+                scheduleHandsFreeRearm(650L)
+            } else if (rearmHandsFreeAfter && !_isListening.value && !isProcessingResponse) {
                 _voiceLoopState.value = if (_isHandsFreePaused.value) VoiceLoopState.PAUSED else VoiceLoopState.IDLE
             }
         }
@@ -414,6 +653,10 @@ class GhostVoiceEngine(
     ) {
         _isHandsFreeActive.value = false
         _isHandsFreePaused.value = false
+        isProcessingResponse = false
+        consecutiveSilentTurns = 0
+        consecutiveWakeMisses = 0
+        urduLocaleFallbackUsed = false
         handsFreeRearmJob?.cancel()
         beginRecognizerTurn(languageMode, onFinalResult, onError)
     }
@@ -433,22 +676,27 @@ class GhostVoiceEngine(
 
         _isHandsFreeActive.value = true
         _isHandsFreePaused.value = false
+        isProcessingResponse = false
+        consecutiveSilentTurns = 0
+        consecutiveWakeMisses = 0
+        urduLocaleFallbackUsed = false
         _voiceError.value = null
         handsFreeRearmJob?.cancel()
 
         beginRecognizerTurn(
             languageMode = languageMode,
-            onFinalResult = { spoken ->
-                handleHandsFreeUtterance(spoken)
-            },
+            onFinalResult = { spoken -> handleHandsFreeUtterance(spoken) },
             onError = onError
         )
     }
 
     fun pauseHandsFree() {
-        if (!_isHandsFreeActive.value) return
-        _isHandsFreePaused.value = true
+        activeTurnToken++
+        isProcessingResponse = false
         handsFreeRearmJob?.cancel()
+        if (_isHandsFreeActive.value) {
+            _isHandsFreePaused.value = true
+        }
         stopRecognizerInternal(keepHandsFreeActive = true)
         _voiceLoopState.value = VoiceLoopState.PAUSED
     }
@@ -463,6 +711,10 @@ class GhostVoiceEngine(
         handsFreeWakeWord = wakeWord.ifBlank { "Hey Ghost" }
         _isHandsFreeActive.value = true
         _isHandsFreePaused.value = false
+        isProcessingResponse = false
+        consecutiveSilentTurns = 0
+        consecutiveWakeMisses = 0
+        urduLocaleFallbackUsed = false
         _voiceError.value = null
         handsFreeRearmJob?.cancel()
         beginRecognizerTurn(
@@ -473,50 +725,98 @@ class GhostVoiceEngine(
     }
 
     fun stopHandsFreeLoop() {
+        activeTurnToken++
+        isProcessingResponse = false
+        consecutiveSilentTurns = 0
+        consecutiveWakeMisses = 0
         _isHandsFreeActive.value = false
         _isHandsFreePaused.value = false
         handsFreeRearmJob?.cancel()
         handsFreeOnCommand = null
-        stopListening()
-        interruptSpeaking()
+        handsFreeOnError = null
+        stopRecognizerInternal(keepHandsFreeActive = false)
+        interruptSpeakingInternal(rearmHandsFreeAfter = false)
         _voiceLoopState.value = VoiceLoopState.IDLE
     }
 
     private fun handleHandsFreeUtterance(spoken: String) {
+        consecutiveSilentTurns = 0
         val extracted = extractCommandIfWakeWordMatches(
             spoken = spoken,
             wakeWord = handsFreeWakeWord,
             requireWakeWord = handsFreeRequireWakeWord
         )
         if (extracted == null) {
-            // Wake word required and not present — quietly resume listening
-            if (_isHandsFreeActive.value && !_isHandsFreePaused.value) {
-                scheduleHandsFreeRearm(450L)
+            consecutiveWakeMisses++
+            if (consecutiveWakeMisses <= MAX_WAKE_WORD_MISSES_BEFORE_PAUSE &&
+                _isHandsFreeActive.value &&
+                !_isHandsFreePaused.value
+            ) {
+                scheduleHandsFreeRearm(1000L)
+            } else if (_isHandsFreeActive.value) {
+                pauseHandsFree()
             }
             return
         }
+        consecutiveWakeMisses = 0
+        isProcessingResponse = true
+        handsFreeRearmJob?.cancel()
         _voiceLoopState.value = VoiceLoopState.PROCESSING
         handsFreeOnCommand?.invoke(extracted)
-        // Re-arming will either happen in onSpeechCompleted() when Ghost finishes speaking,
-        // or after a safety delay if no reply is spoken (handled below).
-        if (!_isSpeaking.value && _isHandsFreeActive.value && !_isHandsFreePaused.value) {
-            scheduleHandsFreeRearm(1400L)
-        }
+        // Re-arming NEVER happens here on a blind timer.
+        // Either onSpeechCompleted() re-arms after voice reply finishes, or
+        // notifyHandsFreeCycleCompleteWithoutSpeech() re-arms when a silent/error cycle completes.
     }
 
     fun notifyHandsFreeCycleCompleteWithoutSpeech() {
-        if (_isHandsFreeActive.value && !_isHandsFreePaused.value && !_isSpeaking.value && !_isListening.value) {
-            scheduleHandsFreeRearm(550L)
-        } else if (!_isHandsFreeActive.value && !_isSpeaking.value && !_isListening.value) {
+        isProcessingResponse = false
+        if (canArmRecognizer(
+                isHandsFreeActive = _isHandsFreeActive.value,
+                isHandsFreePaused = _isHandsFreePaused.value,
+                isSpeaking = _isSpeaking.value,
+                isPreparingSpeech = isPreparingSpeech,
+                isProcessingResponse = false,
+                isListening = _isListening.value
+            )
+        ) {
+            scheduleHandsFreeRearm(800L)
+        } else if (!_isHandsFreeActive.value && !_isSpeaking.value && !isPreparingSpeech && !_isListening.value) {
             _voiceLoopState.value = VoiceLoopState.IDLE
+        }
+    }
+
+    internal fun simulateRecognizerErrorForTest(errorCode: Int) {
+        handleRecognizerErrorInternal(
+            error = errorCode,
+            languageMode = currentLanguageMode,
+            onError = { handsFreeOnError?.invoke(it) },
+            suppressActualRecognizerRestart = true
+        )
+    }
+
+    internal fun simulateRecognizerResultForTest(text: String) {
+        consecutiveSilentTurns = 0
+        _isListening.value = false
+        _partialTranscript.value = text
+        if (text.isNotBlank()) {
+            handleHandsFreeUtterance(text)
         }
     }
 
     private fun scheduleHandsFreeRearm(delayMs: Long) {
         handsFreeRearmJob?.cancel()
+        if (!_isHandsFreeActive.value || _isHandsFreePaused.value) return
         handsFreeRearmJob = mainScope.launch {
             delay(delayMs)
-            if (_isHandsFreeActive.value && !_isHandsFreePaused.value && !_isSpeaking.value && !_isListening.value) {
+            if (canArmRecognizer(
+                    isHandsFreeActive = _isHandsFreeActive.value,
+                    isHandsFreePaused = _isHandsFreePaused.value,
+                    isSpeaking = _isSpeaking.value,
+                    isPreparingSpeech = isPreparingSpeech,
+                    isProcessingResponse = isProcessingResponse,
+                    isListening = _isListening.value
+                )
+            ) {
                 beginRecognizerTurn(
                     languageMode = currentLanguageMode,
                     onFinalResult = { spoken -> handleHandsFreeUtterance(spoken) },
@@ -529,137 +829,243 @@ class GhostVoiceEngine(
     private fun beginRecognizerTurn(
         languageMode: LanguageMode,
         onFinalResult: (String) -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        overrideLanguageTag: String? = null
     ) {
-        mainScope.launch {
-            if (_isSpeaking.value) {
-                // In hands-free mode wait instead of interrupting ongoing assistant response unless user tapped mic manually
+        val startOnMain = {
+            if (_isHandsFreeActive.value && _isHandsFreePaused.value) {
+                // Never start recognizer while paused
+            } else if (isProcessingResponse) {
+                Log.d(TAG, "Recognizer start suppressed: response processing active.")
+            } else if (_isSpeaking.value || isPreparingSpeech) {
                 if (!_isHandsFreeActive.value) {
-                    interruptSpeaking()
+                    interruptSpeakingInternal(rearmHandsFreeAfter = false)
                 } else {
-                    scheduleHandsFreeRearm(700L)
-                    return@launch
+                    Log.d(TAG, "Recognizer start deferred: TTS currently speaking.")
                 }
+            } else if (_isListening.value && speechRecognizer != null) {
+                Log.d(TAG, "Recognizer already listening; ignored duplicate start.")
+            } else {
+                startFreshRecognizer(languageMode, onFinalResult, onError, overrideLanguageTag)
             }
-            _voiceError.value = null
-            _partialTranscript.value = ""
+        }
 
-            if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
-                val msg = "Speech recognition service is not available on this device."
-                _voiceError.value = msg
-                _voiceLoopState.value = VoiceLoopState.ERROR
-                _isHandsFreeActive.value = false
-                onError(msg)
-                return@launch
-            }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            startOnMain()
+        } else {
+            mainScope.launch { startOnMain() }
+        }
+    }
 
+    private fun startFreshRecognizer(
+        languageMode: LanguageMode,
+        onFinalResult: (String) -> Unit,
+        onError: (String) -> Unit,
+        overrideLanguageTag: String?
+    ) {
+        _voiceError.value = null
+        _partialTranscript.value = ""
+
+        val isAvailable = speechAvailabilityOverride ?: SpeechRecognizer.isRecognitionAvailable(appContext)
+        if (!isAvailable) {
+            val msg = "Speech recognition service is not available on this device."
+            _voiceError.value = msg
+            _voiceLoopState.value = VoiceLoopState.ERROR
+            _isHandsFreeActive.value = false
+            onError(msg)
+            return
+        }
+
+        val turnToken = ++activeTurnToken
+        try {
             try {
+                speechRecognizer?.cancel()
                 speechRecognizer?.destroy()
-                val recognizer = SpeechRecognizer.createSpeechRecognizer(appContext)
-                speechRecognizer = recognizer
+            } catch (_: Exception) {
+            }
+            speechRecognizer = null
 
-                recognizer.setRecognitionListener(object : RecognitionListener {
-                    override fun onReadyForSpeech(params: Bundle?) {
-                        _isListening.value = true
-                        _voiceLoopState.value = VoiceLoopState.LISTENING
-                    }
+            val recognizer = SpeechRecognizer.createSpeechRecognizer(appContext)
+            speechRecognizer = recognizer
 
-                    override fun onBeginningOfSpeech() {}
-
-                    override fun onRmsChanged(rmsdB: Float) {
-                        _rmsDb.value = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
-                    }
-
-                    override fun onBufferReceived(buffer: ByteArray?) {}
-
-                    override fun onEndOfSpeech() {
-                        _isListening.value = false
-                        _rmsDb.value = 0f
-                    }
-
-                    override fun onError(error: Int) {
-                        _isListening.value = false
-                        _rmsDb.value = 0f
-                        val msg = mapSpeechError(error)
-                        val benignSilence = error == SpeechRecognizer.ERROR_NO_MATCH ||
-                            error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
-                            error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
-
-                        if (benignSilence && _isHandsFreeActive.value && !_isHandsFreePaused.value) {
-                            scheduleHandsFreeRearm(if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 900L else 450L)
-                            return
-                        }
-
-                        if (!benignSilence) {
-                            _voiceError.value = msg
-                            _voiceLoopState.value = VoiceLoopState.ERROR
-                            if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
-                                error == SpeechRecognizer.ERROR_AUDIO
-                            ) {
-                                _isHandsFreeActive.value = false
-                            } else if (_isHandsFreeActive.value && !_isHandsFreePaused.value) {
-                                scheduleHandsFreeRearm(1800L)
-                            }
-                            onError(msg)
-                        } else if (!_isHandsFreeActive.value) {
-                            _voiceLoopState.value = VoiceLoopState.IDLE
-                        }
-                    }
-
-                    override fun onResults(results: Bundle?) {
-                        _isListening.value = false
-                        _rmsDb.value = 0f
-                        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        val text = matches?.firstOrNull().orEmpty().trim()
-                        _partialTranscript.value = text
-                        if (text.isNotEmpty()) {
-                            _voiceLoopState.value = VoiceLoopState.PROCESSING
-                            onFinalResult(text)
-                        } else if (_isHandsFreeActive.value && !_isHandsFreePaused.value) {
-                            scheduleHandsFreeRearm(450L)
-                        } else {
-                            _voiceLoopState.value = VoiceLoopState.IDLE
-                        }
-                    }
-
-                    override fun onPartialResults(partialResults: Bundle?) {
-                        val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        val text = matches?.firstOrNull().orEmpty()
-                        if (text.isNotEmpty()) {
-                            _partialTranscript.value = text
-                        }
-                    }
-
-                    override fun onEvent(eventType: Int, params: Bundle?) {}
-                })
-
-                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                    val lang = when (languageMode) {
-                        LanguageMode.URDU -> "ur-PK"
-                        LanguageMode.ROMAN_URDU -> "en-PK"
-                        LanguageMode.ENGLISH -> "en-US"
-                    }
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
-                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1600L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+            recognizer.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    if (turnToken != activeTurnToken) return
+                    _isListening.value = true
+                    _voiceLoopState.value = VoiceLoopState.LISTENING
                 }
-                recognizer.startListening(intent)
-                _isListening.value = true
-                _voiceLoopState.value = VoiceLoopState.LISTENING
-            } catch (e: Exception) {
-                _isListening.value = false
-                val msg = e.localizedMessage ?: "Failed to start microphone recognition."
+
+                override fun onBeginningOfSpeech() {}
+
+                override fun onRmsChanged(rmsdB: Float) {
+                    if (turnToken != activeTurnToken) return
+                    val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+                    _rmsDb.value = normalized
+                    _audioSpectrum.value = deriveSpectrumFromScalar(normalized, phaseSeed = (normalized * 100f).toInt())
+                }
+
+                override fun onBufferReceived(buffer: ByteArray?) {}
+
+                override fun onEndOfSpeech() {
+                    if (turnToken != activeTurnToken) return
+                    _isListening.value = false
+                    _rmsDb.value = 0f
+                    _audioSpectrum.value = GhostNeuralTtsClient.ZERO_SPECTRUM
+                }
+
+                override fun onError(error: Int) {
+                    if (turnToken != activeTurnToken) return
+                    handleRecognizerErrorInternal(
+                        error = error,
+                        languageMode = languageMode,
+                        onError = onError,
+                        suppressActualRecognizerRestart = false
+                    )
+                }
+
+                override fun onResults(results: Bundle?) {
+                    if (turnToken != activeTurnToken) return
+                    _isListening.value = false
+                    _rmsDb.value = 0f
+                    _audioSpectrum.value = GhostNeuralTtsClient.ZERO_SPECTRUM
+                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val text = matches?.firstOrNull().orEmpty().trim()
+                    _partialTranscript.value = text
+                    if (text.isNotEmpty()) {
+                        consecutiveSilentTurns = 0
+                        _voiceLoopState.value = VoiceLoopState.PROCESSING
+                        onFinalResult(text)
+                    } else {
+                        handleRecognizerErrorInternal(
+                            error = SpeechRecognizer.ERROR_NO_MATCH,
+                            languageMode = languageMode,
+                            onError = onError,
+                            suppressActualRecognizerRestart = false
+                        )
+                    }
+                }
+
+                override fun onPartialResults(partialResults: Bundle?) {
+                    if (turnToken != activeTurnToken) return
+                    val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val text = matches?.firstOrNull().orEmpty()
+                    if (text.isNotEmpty()) {
+                        _partialTranscript.value = text
+                    }
+                }
+
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+
+            val langTag = overrideLanguageTag ?: when (languageMode) {
+                LanguageMode.URDU -> "ur-PK"
+                LanguageMode.ROMAN_URDU -> "en-PK"
+                LanguageMode.ENGLISH -> "en-US"
+            }
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, langTag)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1300L)
+            }
+            recognizer.startListening(intent)
+            _isListening.value = true
+            _voiceLoopState.value = VoiceLoopState.LISTENING
+        } catch (e: Exception) {
+            _isListening.value = false
+            val msg = e.localizedMessage ?: "Failed to start microphone recognition."
+            _voiceError.value = msg
+            _voiceLoopState.value = VoiceLoopState.ERROR
+            _isHandsFreeActive.value = false
+            onError(msg)
+        }
+    }
+
+    private fun handleRecognizerErrorInternal(
+        error: Int,
+        languageMode: LanguageMode,
+        onError: (String) -> Unit,
+        suppressActualRecognizerRestart: Boolean
+    ) {
+        _isListening.value = false
+        _rmsDb.value = 0f
+
+        val isSilenceLike = error == SpeechRecognizer.ERROR_NO_MATCH ||
+            error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
+            error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+        if (isSilenceLike) {
+            consecutiveSilentTurns++
+        }
+
+        val decision = resolveRecognizerErrorDecision(
+            errorCode = error,
+            isHandsFreeActive = _isHandsFreeActive.value,
+            isHandsFreePaused = _isHandsFreePaused.value,
+            consecutiveSilentTurnsAfterError = consecutiveSilentTurns,
+            languageMode = languageMode,
+            localeFallbackAlreadyUsed = urduLocaleFallbackUsed
+        )
+
+        when (decision) {
+            HandsFreeErrorDecision.RETRY_FALLBACK_LOCALE -> {
+                urduLocaleFallbackUsed = true
+                if (!suppressActualRecognizerRestart) {
+                    beginRecognizerTurn(
+                        languageMode = languageMode,
+                        onFinalResult = { spoken ->
+                            if (_isHandsFreeActive.value) handleHandsFreeUtterance(spoken) else handsFreeOnCommand?.invoke(spoken)
+                        },
+                        onError = onError,
+                        overrideLanguageTag = "en-PK"
+                    )
+                }
+            }
+            HandsFreeErrorDecision.REARM_AFTER_BACKOFF -> {
+                val backoffMs = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1200L else 2000L
+                if (!suppressActualRecognizerRestart) {
+                    scheduleHandsFreeRearm(backoffMs)
+                }
+            }
+            HandsFreeErrorDecision.PAUSE_AFTER_SILENCE -> {
+                handsFreeRearmJob?.cancel()
+                _isHandsFreePaused.value = true
+                _voiceLoopState.value = VoiceLoopState.PAUSED
+                _voiceError.value = null
+                try {
+                    speechRecognizer?.destroy()
+                } catch (_: Exception) {
+                }
+                speechRecognizer = null
+            }
+            HandsFreeErrorDecision.STOP_ON_FATAL_ERROR -> {
+                val msg = mapSpeechError(error)
+                handsFreeRearmJob?.cancel()
+                _isHandsFreeActive.value = false
+                _isHandsFreePaused.value = false
                 _voiceError.value = msg
                 _voiceLoopState.value = VoiceLoopState.ERROR
                 onError(msg)
+            }
+            HandsFreeErrorDecision.IDLE_SINGLE_TURN -> {
+                if (!isSilenceLike) {
+                    val msg = mapSpeechError(error)
+                    _voiceError.value = msg
+                    _voiceLoopState.value = VoiceLoopState.ERROR
+                    onError(msg)
+                } else {
+                    _voiceLoopState.value = VoiceLoopState.IDLE
+                }
             }
         }
     }
 
     fun stopListening() {
+        activeTurnToken++
+        isProcessingResponse = false
+        consecutiveSilentTurns = 0
+        consecutiveWakeMisses = 0
         _isHandsFreeActive.value = false
         _isHandsFreePaused.value = false
         handsFreeRearmJob?.cancel()
@@ -667,27 +1073,43 @@ class GhostVoiceEngine(
     }
 
     private fun stopRecognizerInternal(keepHandsFreeActive: Boolean) {
-        mainScope.launch {
+        val stopOnMain = {
             try {
                 speechRecognizer?.stopListening()
                 speechRecognizer?.cancel()
+                speechRecognizer?.destroy()
             } catch (_: Exception) {
             } finally {
+                speechRecognizer = null
                 _isListening.value = false
                 _rmsDb.value = 0f
-                if (!keepHandsFreeActive && !_isSpeaking.value) {
+                if (!_isSpeaking.value) {
+                    _audioSpectrum.value = GhostNeuralTtsClient.ZERO_SPECTRUM
+                }
+                if (!keepHandsFreeActive && !_isSpeaking.value && !isPreparingSpeech && !isProcessingResponse) {
                     _voiceLoopState.value = VoiceLoopState.IDLE
                 }
             }
         }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            stopOnMain()
+        } else {
+            mainScope.launch { stopOnMain() }
+        }
     }
 
     fun release() {
+        activeTurnToken++
         handsFreeRearmJob?.cancel()
+        ttsTimeoutJob?.cancel()
         neuralSpeakJob?.cancel()
+        androidSpeakJob?.cancel()
+        pendingSynthUtterances.values.forEach { it.complete(false) }
+        pendingSynthUtterances.clear()
         neuralTts.stopPlayback()
         try {
             speechRecognizer?.destroy()
+            speechRecognizer = null
             tts?.shutdown()
         } catch (_: Exception) {
         }
@@ -716,10 +1138,83 @@ class GhostVoiceEngine(
         SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Recognizer busy."
         SpeechRecognizer.ERROR_SERVER -> "Speech server unavailable."
         SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech input detected."
+        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "Speech recognition language pack unavailable on device."
         else -> "Speech recognition error ($code)."
     }
 
     companion object {
+        internal const val MAX_CONSECUTIVE_SILENT_TURNS = 1
+        internal const val MAX_WAKE_WORD_MISSES_BEFORE_PAUSE = 2
+
+        internal fun deriveSpectrumFromScalar(level: Float, phaseSeed: Int = 0): List<Float> {
+            val clamped = level.coerceIn(0f, 1f)
+            if (clamped <= 0.01f) return GhostNeuralTtsClient.ZERO_SPECTRUM
+            return List(12) { idx ->
+                val centerWeight = 1f - (kotlin.math.abs(idx - 5.5f) / 7.5f)
+                val ripple = 0.72f + 0.28f * kotlin.math.abs(kotlin.math.sin((idx * 0.65f) + (phaseSeed * 0.35f)))
+                (clamped * centerWeight * ripple).coerceIn(0.04f, 1f)
+            }
+        }
+
+        internal fun canArmRecognizer(
+            isHandsFreeActive: Boolean,
+            isHandsFreePaused: Boolean,
+            isSpeaking: Boolean,
+            isPreparingSpeech: Boolean,
+            isProcessingResponse: Boolean,
+            isListening: Boolean
+        ): Boolean {
+            return isHandsFreeActive &&
+                !isHandsFreePaused &&
+                !isSpeaking &&
+                !isPreparingSpeech &&
+                !isProcessingResponse &&
+                !isListening
+        }
+
+        internal fun resolveRecognizerErrorDecision(
+            errorCode: Int,
+            isHandsFreeActive: Boolean,
+            isHandsFreePaused: Boolean,
+            consecutiveSilentTurnsAfterError: Int,
+            languageMode: LanguageMode,
+            localeFallbackAlreadyUsed: Boolean
+        ): HandsFreeErrorDecision {
+            val isLocaleError = errorCode == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                errorCode == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE
+            if (isLocaleError && languageMode == LanguageMode.URDU && !localeFallbackAlreadyUsed) {
+                return HandsFreeErrorDecision.RETRY_FALLBACK_LOCALE
+            }
+            if (!isHandsFreeActive) {
+                return HandsFreeErrorDecision.IDLE_SINGLE_TURN
+            }
+            if (isHandsFreePaused) {
+                return HandsFreeErrorDecision.PAUSE_AFTER_SILENCE
+            }
+            if (errorCode == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
+                errorCode == SpeechRecognizer.ERROR_AUDIO ||
+                errorCode == SpeechRecognizer.ERROR_CLIENT ||
+                errorCode == SpeechRecognizer.ERROR_NETWORK ||
+                errorCode == SpeechRecognizer.ERROR_NETWORK_TIMEOUT ||
+                errorCode == SpeechRecognizer.ERROR_SERVER ||
+                isLocaleError
+            ) {
+                return HandsFreeErrorDecision.STOP_ON_FATAL_ERROR
+            }
+            if (errorCode == SpeechRecognizer.ERROR_NO_MATCH ||
+                errorCode == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
+                errorCode == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+            ) {
+                return if (consecutiveSilentTurnsAfterError <= MAX_CONSECUTIVE_SILENT_TURNS) {
+                    HandsFreeErrorDecision.REARM_AFTER_BACKOFF
+                } else {
+                    HandsFreeErrorDecision.PAUSE_AFTER_SILENCE
+                }
+            }
+            return HandsFreeErrorDecision.PAUSE_AFTER_SILENCE
+        }
+
         fun sanitizeTextForSpeech(raw: String): String {
             return raw
                 .replace("```", " ")

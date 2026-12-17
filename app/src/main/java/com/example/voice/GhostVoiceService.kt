@@ -30,6 +30,7 @@ import com.example.overlay.CompanionOrbState
 import com.example.overlay.GhostCompanionBus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,6 +42,7 @@ import kotlinx.coroutines.launch
 class GhostVoiceService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var activeBgRequestJob: Job? = null
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var voiceEngine: GhostVoiceEngine? = null
@@ -312,7 +314,9 @@ class GhostVoiceService : Service() {
             return
         }
 
-        serviceScope.launch {
+        activeBgRequestJob?.cancel()
+        activeBgRequestJob = serviceScope.launch {
+            voiceEngine?.markProcessing()
             GhostCompanionBus.updateState(CompanionOrbState.THINKING, "Processing...")
             try {
                 val langRule = when (languageMode) {
@@ -327,15 +331,28 @@ class GhostVoiceService : Service() {
                     systemPrompt = "You are GHOST AI, a calm, authoritative, natural male personal assistant. Give concise, emotionally natural spoken responses. $langRule\n$nameRule",
                     prompt = cleanedCommand
                 ).collect { acc -> reply = acc }
-                if (customUserName.isNotBlank() && reply.contains(customUserName, ignoreCase = true)) {
+                val cleanReply = reply.trim()
+                if (cleanReply.isEmpty()) {
+                    GhostCompanionBus.updateState(
+                        CompanionOrbState.ERROR,
+                        status = "Gemini error",
+                        error = "Gemini returned an empty voice response."
+                    )
+                    voiceEngine?.notifyHandsFreeCycleCompleteWithoutSpeech()
+                    return@launch
+                }
+                if (customUserName.isNotBlank() && cleanReply.contains(customUserName, ignoreCase = true)) {
                     nameThrottler.recordExternalNamedReply()
                 }
-                GhostCompanionBus.updateReply(reply)
-                if (speakReply && reply.isNotBlank()) {
-                    voiceEngine?.speak(reply)
+                GhostCompanionBus.updateReply(cleanReply)
+                if (speakReply) {
+                    voiceEngine?.speak(cleanReply)
                 } else {
                     voiceEngine?.notifyHandsFreeCycleCompleteWithoutSpeech()
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                voiceEngine?.notifyHandsFreeCycleCompleteWithoutSpeech()
+                throw e
             } catch (e: Exception) {
                 GhostCompanionBus.updateState(
                     CompanionOrbState.ERROR,
@@ -361,6 +378,7 @@ class GhostVoiceService : Service() {
     }
 
     private fun stopHandsFree() {
+        activeBgRequestJob?.cancel()
         _isRunning.value = false
         _isPaused.value = false
         voiceEngine?.stopHandsFreeLoop()

@@ -478,12 +478,25 @@ private fun AnimatedBackCompanionOverlay(
     val isListening by viewModel.isListening.collectAsStateWithLifecycle()
     val isSpeaking by viewModel.isSpeaking.collectAsStateWithLifecycle()
     val rms by viewModel.voiceRms.collectAsStateWithLifecycle()
+    val audioSpectrum by viewModel.audioSpectrum.collectAsStateWithLifecycle()
+    val voiceError by viewModel.voiceError.collectAsStateWithLifecycle()
     val transcript by viewModel.partialTranscript.collectAsStateWithLifecycle()
     val streamState by viewModel.chatStreamState.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
 
     val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) viewModel.startHandsFreeListening()
+    }
+
+    val bgState = remember(voiceLoopState, isSpeaking, isListening, isHandsFreePaused, streamState, voiceError) {
+        resolveGhostBackgroundState(
+            voiceLoopState = voiceLoopState,
+            isSpeaking = isSpeaking,
+            isListening = isListening,
+            isHandsFreePaused = isHandsFreePaused,
+            streamState = streamState,
+            voiceError = voiceError
+        )
     }
 
     val orbVisualState = remember(isOnline, voiceLoopState, streamState) {
@@ -519,26 +532,34 @@ private fun AnimatedBackCompanionOverlay(
             .padding(20.dp),
         contentAlignment = Alignment.Center
     ) {
-        Column(
+        Box(
             modifier = Modifier
                 .widthIn(max = 420.dp)
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(28.dp))
-                .background(
-                    Brush.verticalGradient(
-                        listOf(GhostCharcoalElevated, GhostPureBlack)
-                    )
-                )
                 .border(1.5.dp, GhostCrimsonBright.copy(alpha = 0.85f), RoundedCornerShape(28.dp))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClick = {}
                 )
-                .padding(20.dp)
-                .testTag("back_companion_overlay"),
-            horizontalAlignment = Alignment.CenterHorizontally
+                .testTag("back_companion_overlay")
         ) {
+            GhostBackgroundVisualizer(
+                state = bgState,
+                audioLevel = rms,
+                audioSpectrum = audioSpectrum,
+                readabilityScrimAlpha = 0.28f,
+                centerVerticalBias = 0.40f,
+                visualizerTestTag = "companion_background_visualizer",
+                modifier = Modifier.matchParentSize()
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -662,7 +683,7 @@ private fun AnimatedBackCompanionOverlay(
                     icon = Icons.Outlined.StopCircle,
                     enabled = isHandsFreeActive || isSpeaking || isListening,
                     modifier = Modifier.weight(0.75f),
-                    onClick = { viewModel.stopHandsFreeListening() }
+                    onClick = { viewModel.stopVoicePlaybackAndListening() }
                 )
             }
 
@@ -684,6 +705,7 @@ private fun AnimatedBackCompanionOverlay(
                     modifier = Modifier.weight(1f).testTag("back_companion_exit_btn"),
                     onClick = onExitApp
                 )
+            }
             }
         }
     }

@@ -43,6 +43,8 @@ fun AiApiSettingsScreen(
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
     val diagBusy by viewModel.geminiDiagBusy.collectAsStateWithLifecycle()
     val diagResult by viewModel.geminiDiagState.collectAsStateWithLifecycle()
+    val verifiedPersonalModels by viewModel.verifiedPersonalModels.collectAsStateWithLifecycle()
+    val modelsRefreshBusy by viewModel.modelsRefreshBusy.collectAsStateWithLifecycle()
 
     var editingKey by remember(apiConfig.hasSavedKey) { mutableStateOf(!apiConfig.hasSavedKey) }
     var keyDraft by remember { mutableStateOf("") }
@@ -333,33 +335,63 @@ fun AiApiSettingsScreen(
 
             // 4. Model Selection (Active Provider)
             GhostCard {
-                Text(
-                    if (apiConfig.engineMode == AiEngineMode.PERSONAL_API_KEY) "Gemini REST API Model"
-                    else "Firebase AI Logic Model",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = GhostWhite
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        if (apiConfig.engineMode == AiEngineMode.PERSONAL_API_KEY) "Gemini REST API Model"
+                        else "Firebase AI Logic Model",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = GhostWhite
+                    )
+                    if (apiConfig.engineMode == AiEngineMode.PERSONAL_API_KEY) {
+                        StatusBadge(
+                            label = if (apiConfig.modelsVerifiedFromApi) "LIVE VERIFIED" else "DEFAULT CATALOG",
+                            active = apiConfig.modelsVerifiedFromApi,
+                            activeColor = GhostSuccess,
+                            inactiveColor = GhostWarning
+                        )
+                    }
+                }
                 Spacer(modifier = Modifier.height(6.dp))
                 if (apiConfig.engineMode == AiEngineMode.PERSONAL_API_KEY) {
-                    GeminiKeyStore.PERSONAL_GEMINI_MODELS.forEach { (id, desc) ->
+                    val modelChoices = verifiedPersonalModels.ifEmpty {
+                        GeminiKeyStore.PERSONAL_GEMINI_MODELS.map { (id, desc) ->
+                            com.example.ai.VerifiedGeminiModel(id = id, displayName = id, description = desc)
+                        }
+                    }
+                    modelChoices.forEach { spec ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { viewModel.setPersonalGeminiModel(id) }
+                                .clickable { viewModel.setPersonalGeminiModel(spec.id) }
                                 .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             RadioButton(
-                                selected = apiConfig.personalModelId == id,
-                                onClick = { viewModel.setPersonalGeminiModel(id) },
+                                selected = apiConfig.personalModelId == spec.id,
+                                onClick = { viewModel.setPersonalGeminiModel(spec.id) },
                                 colors = RadioButtonDefaults.colors(selectedColor = GhostCrimsonBright)
                             )
                             Column {
-                                Text(id, style = MaterialTheme.typography.bodyLarge, color = GhostWhite)
-                                Text(desc, style = MaterialTheme.typography.labelSmall, color = GhostSilver)
+                                Text(spec.id, style = MaterialTheme.typography.bodyLarge, color = GhostWhite)
+                                Text(spec.description, style = MaterialTheme.typography.labelSmall, color = GhostSilver)
                             }
                         }
                     }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    GhostOutlinedButton(
+                        text = if (modelsRefreshBusy) "Fetching Official Models..." else "Refresh Supported Models",
+                        icon = Icons.Outlined.Sync,
+                        enabled = !modelsRefreshBusy,
+                        modifier = Modifier.fillMaxWidth().testTag("refresh_gemini_models_button"),
+                        onClick = {
+                            val typed = if (editingKey && keyDraft.isNotBlank()) keyDraft.trim() else null
+                            viewModel.refreshGeminiModels(typed)
+                        }
+                    )
                 } else {
                     SUPPORTED_GHOST_MODELS.forEach { spec ->
                         Row(

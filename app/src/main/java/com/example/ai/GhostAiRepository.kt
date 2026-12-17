@@ -28,6 +28,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -42,11 +43,16 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 
 private const val TAG = "GhostAiRepository"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val REST_OVERALL_TIMEOUT_MS = 45_000L
+private const val MAX_REST_ATTEMPTS = 3
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -85,13 +91,22 @@ class GhostAiRepository(context: Context) {
     private val _isOnline = MutableStateFlow(checkCurrentConnectivity())
     val isOnline: StateFlow<Boolean> = _isOnline.asStateFlow()
 
-    private val httpClient: OkHttpClient by lazy {
+    @Volatile
+    internal var restApiBaseUrl: String = "https://generativelanguage.googleapis.com"
+
+    @Volatile
+    internal var customHttpClient: OkHttpClient? = null
+
+    private val defaultHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(40, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(30, TimeUnit.SECONDS)
             .build()
     }
+
+    private fun activeHttpClient(): OkHttpClient = customHttpClient ?: defaultHttpClient
 
     init {
         try {
@@ -173,13 +188,36 @@ class GhostAiRepository(context: Context) {
         return content { text(buildSystemPromptText(languageMode, memories)) }
     }
 
+    private fun normalizeFirebaseModelId(requestedModel: String): String {
+        val clean = requestedModel.removePrefix("models/").trim()
+        return if (SUPPORTED_GHOST_MODELS.any { it.id == clean }) clean else "gemini-4-hydrogen"
+    }
+
     private fun resolvePersonalRestModel(requestedModel: String): String {
-        val configured = keyStore.getPersonalModelId()
-        return when {
-            requestedModel.startsWith("gemini-2.5") || requestedModel.startsWith("gemini-3") -> requestedModel
-            configured.isNotBlank() -> configured
-            else -> "gemini-2.5-flash"
+        val verifiedIds = keyStore.verifiedPersonalModels.value.map { it.id }
+        val configured = keyStore.getPersonalModelId().removePrefix("models/").trim()
+        val reqClean = requestedModel.removePrefix("models/").trim()
+
+        // Prefer the user's saved Personal REST model if verified or non-Firebase alias
+        if (configured.isNotBlank() && !isFirebaseInternalAlias(configured)) {
+            if (verifiedIds.isEmpty() || verifiedIds.contains(configured)) {
+                return configured
+            }
         }
+        // Only honor requestedModel on REST if it matches a verified REST model ID
+        if (reqClean.isNotBlank() && !isFirebaseInternalAlias(reqClean) && verifiedIds.contains(reqClean)) {
+            return reqClean
+        }
+        return verifiedIds.firstOrNull { !isFirebaseInternalAlias(it) }
+            ?: configured.takeIf { it.isNotBlank() && !isFirebaseInternalAlias(it) }
+            ?: "gemini-2.5-flash"
+    }
+
+    private fun isFirebaseInternalAlias(modelId: String): Boolean {
+        return modelId == "gemini-4-hydrogen" ||
+            modelId == "gemini-3.8-flash" ||
+            modelId == "gemini-3.5-flash-lite" ||
+            modelId == "gemini-4-argon"
     }
 
     private fun activePersonalKeyIfEnabled(): String? {
@@ -229,23 +267,32 @@ class GhostAiRepository(context: Context) {
         systemInstruction: Content? = null,
         responseSchema: Schema? = null,
         maxTokens: Int? = null,
+        onModelRecovered: ((String) -> Unit)? = null,
         block: suspend (GenerativeModel) -> T
     ): T {
-        val primary = createGenerativeModel(primaryModelName, systemInstruction, responseSchema, maxTokens)
-        if (primaryModelName == "gemini-3.5-flash-lite") {
-            return withTimeout(FALLBACK_TIMEOUT_MS) { block(primary) }
+        val normalizedPrimary = normalizeFirebaseModelId(primaryModelName)
+        if (normalizedPrimary != primaryModelName) {
+            onModelRecovered?.invoke(normalizedPrimary)
         }
-        val fallback = createGenerativeModel("gemini-3.5-flash-lite", systemInstruction, responseSchema, maxTokens)
+        val primary = createGenerativeModel(normalizedPrimary, systemInstruction, responseSchema, maxTokens)
+        val fallbackName = if (normalizedPrimary == "gemini-3.5-flash-lite") "gemini-4-hydrogen" else "gemini-3.5-flash-lite"
+        val fallback = createGenerativeModel(fallbackName, systemInstruction, responseSchema, maxTokens)
         try {
             return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model $primaryModelName timed out; falling back to gemini-3.5-flash-lite", e)
+            Log.w(TAG, "Primary model $normalizedPrimary timed out; falling back to $fallbackName", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) throw e
-            Log.w(TAG, "Primary model $primaryModelName hit transient failure; falling back", e)
+            val isMissingModel = isModelNotFoundError(e)
+            if (!isTransientAiFailure(e) && !isMissingModel) throw e
+            if (isMissingModel) {
+                Log.w(TAG, "Primary model $normalizedPrimary not found; switching to $fallbackName", e)
+                onModelRecovered?.invoke(fallbackName)
+            } else {
+                Log.w(TAG, "Primary model $normalizedPrimary hit transient failure; falling back to $fallbackName", e)
+            }
         }
         return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
     }
@@ -255,7 +302,8 @@ class GhostAiRepository(context: Context) {
         languageMode: LanguageMode,
         memories: List<MemoryFactEntity>,
         history: List<ChatMessageEntity>,
-        userPrompt: String
+        userPrompt: String,
+        onModelRecovered: ((String) -> Unit)? = null
     ): Flow<String> = flow {
         val sysText = buildSystemPromptText(languageMode, memories)
         val personalKey = activePersonalKeyIfEnabled()
@@ -283,7 +331,8 @@ class GhostAiRepository(context: Context) {
                 modelId = restModel,
                 contents = contents,
                 systemInstructionText = sysText,
-                responseMimeType = null
+                responseMimeType = null,
+                onModelRecovered = onModelRecovered
             )
             emit(text)
             return@flow
@@ -302,7 +351,7 @@ class GhostAiRepository(context: Context) {
             }
         }
         val accumulated = StringBuilder()
-        runWithFallback(modelName, systemInstruction = sys) { model ->
+        runWithFallback(modelName, systemInstruction = sys, onModelRecovered = onModelRecovered) { model ->
             val chat = model.startChat(history = chatHistory)
             accumulated.clear()
             chat.sendMessageStream(userPrompt).collect { chunk ->
@@ -321,7 +370,8 @@ class GhostAiRepository(context: Context) {
     fun streamTextPrompt(
         modelName: String = "gemini-4-hydrogen",
         systemPrompt: String? = null,
-        prompt: String
+        prompt: String,
+        onModelRecovered: ((String) -> Unit)? = null
     ): Flow<String> = flow {
         val personalKey = activePersonalKeyIfEnabled()
         if (personalKey != null) {
@@ -337,7 +387,8 @@ class GhostAiRepository(context: Context) {
                 modelId = restModel,
                 contents = contents,
                 systemInstructionText = systemPrompt,
-                responseMimeType = null
+                responseMimeType = null,
+                onModelRecovered = onModelRecovered
             )
             emit(text)
             return@flow
@@ -349,7 +400,7 @@ class GhostAiRepository(context: Context) {
 
         val sys = systemPrompt?.let { content { text(it) } }
         val accumulated = StringBuilder()
-        runWithFallback(modelName, systemInstruction = sys) { model ->
+        runWithFallback(modelName, systemInstruction = sys, onModelRecovered = onModelRecovered) { model ->
             accumulated.clear()
             model.generateContentStream(prompt).collect { chunk ->
                 val delta = chunk.text
@@ -534,6 +585,84 @@ class GhostAiRepository(context: Context) {
         return verifyPersonalApiKeyInternal(rawKey, modelId, persistOutcome = candidateKeyOrNull.isNullOrBlank() || keyStore.hasSavedApiKey())
     }
 
+    suspend fun fetchSupportedPersonalModels(apiKey: String): List<VerifiedGeminiModel> =
+        withContext(Dispatchers.IO) {
+            val url = "${restApiBaseUrl.trimEnd('/')}/v1beta/models?pageSize=100"
+            val request = Request.Builder()
+                .url(url)
+                .addHeader("x-goog-api-key", apiKey)
+                .get()
+                .build()
+
+            withTimeout(20_000L) {
+                activeHttpClient().newCall(request).execute().use { resp ->
+                    val rawBody = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val apiMsg = runCatching {
+                            JSONObject(rawBody).optJSONObject("error")?.optString("message")
+                        }.getOrNull().orEmpty()
+                        throw IllegalStateException("HTTP ${resp.code}: ${apiMsg.ifBlank { resp.message }}")
+                    }
+                    val root = JSONObject(rawBody)
+                    val arr = root.optJSONArray("models") ?: JSONArray()
+                    val parsed = mutableListOf<VerifiedGeminiModel>()
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val rawName = obj.optString("name").removePrefix("models/").trim()
+                        if (rawName.isBlank()) continue
+                        val methodsArr = obj.optJSONArray("supportedGenerationMethods") ?: JSONArray()
+                        val supportsGenerate = (0 until methodsArr.length()).any { idx ->
+                            methodsArr.optString(idx) == "generateContent"
+                        }
+                        if (!supportsGenerate) continue
+
+                        val lower = rawName.lowercase()
+                        if (!lower.startsWith("gemini-") ||
+                            "embedding" in lower ||
+                            "imagen" in lower ||
+                            "veo" in lower ||
+                            "aqa" in lower ||
+                            "tts" in lower ||
+                            "native-audio" in lower ||
+                            "robotics" in lower ||
+                            "computer-use" in lower ||
+                            lower.startsWith("gemini-1.") ||
+                            lower == "gemini-pro"
+                        ) {
+                            continue
+                        }
+                        val display = obj.optString("displayName").ifBlank { rawName }
+                        val desc = obj.optString("description").take(110)
+                            .ifBlank { "Supported for generateContent ($display)" }
+                        parsed.add(VerifiedGeminiModel(id = rawName, displayName = display, description = desc))
+                    }
+
+                    val ranked = parsed.distinctBy { it.id }.sortedWith(
+                        compareBy<VerifiedGeminiModel> { modelPriorityScore(it.id) }.thenBy { it.id }
+                    )
+                    if (ranked.isNotEmpty()) {
+                        keyStore.updateVerifiedPersonalModels(ranked)
+                    }
+                    ranked
+                }
+            }
+        }
+
+    private fun modelPriorityScore(id: String): Int {
+        val l = id.lowercase()
+        return when {
+            l == "gemini-2.5-flash" -> 0
+            l == "gemini-2.5-flash-lite" -> 1
+            l == "gemini-2.5-pro" -> 2
+            l.startsWith("gemini-3") && "flash" in l -> 3
+            l.startsWith("gemini-2.5") -> 4
+            l.startsWith("gemini-3") -> 5
+            l == "gemini-2.0-flash" -> 6
+            l.startsWith("gemini-2.0") -> 7
+            else -> 10
+        }
+    }
+
     private suspend fun verifyPersonalApiKeyInternal(
         apiKey: String?,
         modelId: String,
@@ -551,24 +680,38 @@ class GhostAiRepository(context: Context) {
             return res
         }
         return try {
+            // Query official /v1beta/models list first so we never test against a removed/invalid model
+            val verifiedModels = runCatching { fetchSupportedPersonalModels(apiKey) }.getOrElse { emptyList() }
+            var selectedModel = modelId.removePrefix("models/").trim().ifBlank { "gemini-2.5-flash" }
+            if (verifiedModels.isNotEmpty() && verifiedModels.none { it.id.equals(selectedModel, ignoreCase = true) }) {
+                selectedModel = verifiedModels.first().id
+                if (persistOutcome) {
+                    keyStore.setPersonalModelId(selectedModel)
+                }
+            }
+
             val contents = JSONArray().put(
                 JSONObject().apply {
                     put("role", "user")
                     put("parts", JSONArray().put(JSONObject().put("text", "Reply with only the words: GHOST ONLINE")))
                 }
             )
+            var finalUsedModel = selectedModel
             val text = executeDirectRestGenerate(
                 apiKey = apiKey,
-                modelId = modelId,
+                modelId = selectedModel,
                 contents = contents,
                 systemInstructionText = null,
                 responseMimeType = null,
-                maxTokens = 64
+                maxTokens = 64,
+                onModelRecovered = { recovered ->
+                    finalUsedModel = recovered
+                }
             )
             val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
-            val detail = "Verified via Gemini REST ($modelId): ${text.trim().take(48)}"
-            if (persistOutcome) keyStore.recordConnectionTestResult(true, modelId, elapsed, detail)
-            GeminiDiagnosticResult(true, modelId, elapsed, detail)
+            val detail = "Verified via Gemini REST ($finalUsedModel): ${text.trim().take(48)}"
+            if (persistOutcome) keyStore.recordConnectionTestResult(true, finalUsedModel, elapsed, detail)
+            GeminiDiagnosticResult(true, finalUsedModel, elapsed, detail)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -585,39 +728,94 @@ class GhostAiRepository(context: Context) {
         contents: JSONArray,
         systemInstructionText: String?,
         responseMimeType: String?,
-        maxTokens: Int? = null
-    ): String = withContext(Dispatchers.IO) {
-        val cleanModel = modelId.removePrefix("models/").trim().ifBlank { "gemini-2.5-flash" }
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent"
+        maxTokens: Int? = null,
+        onModelRecovered: ((String) -> Unit)? = null
+    ): String = withTimeout(REST_OVERALL_TIMEOUT_MS) {
+        withContext(Dispatchers.IO) {
+            var activeModel = modelId.removePrefix("models/").trim().ifBlank { "gemini-2.5-flash" }
+            var modelRecoveryAttempted = false
+            var lastError: Exception? = null
 
-        val payload = JSONObject().apply {
-            put("contents", contents)
-            if (!systemInstructionText.isNullOrBlank()) {
-                put(
-                    "systemInstruction",
-                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstructionText)))
-                )
+            val payload = JSONObject().apply {
+                put("contents", contents)
+                if (!systemInstructionText.isNullOrBlank()) {
+                    put(
+                        "systemInstruction",
+                        JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstructionText)))
+                    )
+                }
+                val genCfg = JSONObject()
+                if (!responseMimeType.isNullOrBlank()) genCfg.put("responseMimeType", responseMimeType)
+                if (maxTokens != null) genCfg.put("maxOutputTokens", maxTokens)
+                if (genCfg.length() > 0) put("generationConfig", genCfg)
             }
-            val genCfg = JSONObject()
-            if (!responseMimeType.isNullOrBlank()) genCfg.put("responseMimeType", responseMimeType)
-            if (maxTokens != null) genCfg.put("maxOutputTokens", maxTokens)
-            if (genCfg.length() > 0) put("generationConfig", genCfg)
+            val payloadJson = payload.toString()
+
+            var attempt = 0
+            while (attempt < MAX_REST_ATTEMPTS) {
+                currentCoroutineContext().ensureActive()
+                val url = "${restApiBaseUrl.trimEnd('/')}/v1beta/models/$activeModel:generateContent"
+                val request = Request.Builder()
+                    .url(url)
+                    .addHeader("Content-Type", "application/json")
+                    .addHeader("x-goog-api-key", apiKey)
+                    .post(payloadJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+
+                try {
+                    return@withContext executeSingleRestCall(request)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: HttpStatusException) {
+                    lastError = e
+                    if (e.code == 404 && !modelRecoveryAttempted) {
+                        modelRecoveryAttempted = true
+                        val discovered = runCatching { fetchSupportedPersonalModels(apiKey) }.getOrElse { emptyList() }
+                        val replacement = discovered.firstOrNull { !it.id.equals(activeModel, ignoreCase = true) }?.id
+                        if (!replacement.isNullOrBlank()) {
+                            Log.w(TAG, "Model $activeModel not found (404); auto-selected verified model $replacement")
+                            activeModel = replacement
+                            keyStore.setPersonalModelId(replacement)
+                            onModelRecovered?.invoke(replacement)
+                            continue
+                        }
+                        throw e
+                    }
+                    val retryable = e.code == 429 || e.code == 500 || e.code == 503 || e.code == 504
+                    if (!retryable || attempt >= MAX_REST_ATTEMPTS - 1) {
+                        throw e
+                    }
+                    attempt++
+                    delay(800L * attempt)
+                } catch (e: SocketTimeoutException) {
+                    lastError = e
+                    if (attempt >= MAX_REST_ATTEMPTS - 1) throw e
+                    attempt++
+                    delay(800L * attempt)
+                } catch (e: InterruptedIOException) {
+                    lastError = e
+                    if (attempt >= MAX_REST_ATTEMPTS - 1) throw e
+                    attempt++
+                    delay(800L * attempt)
+                } catch (e: IOException) {
+                    lastError = e
+                    if (attempt >= MAX_REST_ATTEMPTS - 1) throw e
+                    attempt++
+                    delay(800L * attempt)
+                }
+            }
+            throw (lastError ?: IllegalStateException("Gemini API request failed after retries."))
         }
+    }
 
-        val request = Request.Builder()
-            .url(url)
-            .addHeader("Content-Type", "application/json")
-            .addHeader("x-goog-api-key", apiKey)
-            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
-
-        httpClient.newCall(request).execute().use { resp ->
+    private fun executeSingleRestCall(request: Request): String {
+        activeHttpClient().newCall(request).execute().use { resp ->
             val rawBody = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 val apiMsg = runCatching {
                     JSONObject(rawBody).optJSONObject("error")?.optString("message")
                 }.getOrNull().orEmpty()
-                throw IllegalStateException("HTTP ${resp.code}: ${apiMsg.ifBlank { resp.message }}")
+                throw HttpStatusException(resp.code, "HTTP ${resp.code}: ${apiMsg.ifBlank { resp.message }}")
             }
             val root = JSONObject(rawBody)
             val candidates = root.optJSONArray("candidates")
@@ -637,9 +835,11 @@ class GhostAiRepository(context: Context) {
             if (text.isBlank()) {
                 throw IllegalStateException("Gemini API returned an empty text response.")
             }
-            text
+            return text
         }
     }
+
+    private class HttpStatusException(val code: Int, message: String) : IllegalStateException(message)
 
     private fun scaleBitmapIfNeeded(src: Bitmap, maxDim: Int): Bitmap {
         val width = src.width
@@ -652,6 +852,14 @@ class GhostAiRepository(context: Context) {
     }
 
     companion object {
+        fun isModelNotFoundError(error: Throwable): Boolean {
+            val lower = error.message.orEmpty().lowercase()
+            return "http 404" in lower ||
+                "not found" in lower ||
+                "is not supported for generatecontent" in lower ||
+                ("models/" in lower && "not" in lower && "found" in lower)
+        }
+
         fun formatFriendlyError(error: Throwable): String {
             val msg = error.message.orEmpty()
             val lower = msg.lowercase()
@@ -660,15 +868,25 @@ class GhostAiRepository(context: Context) {
                     "Invalid Gemini API key (rejected by Google Gemini API). Check or replace your key in Settings > AI & API."
                 error is QuotaExceededException || "quota" in lower || "429" in lower || "resource_exhausted" in lower ->
                     "Gemini quota or rate limit reached. Wait a moment or switch models in Settings."
-                error is RequestTimeoutException || error is TimeoutCancellationException || "timed out" in lower || "deadline exceeded" in lower ->
+                error is RequestTimeoutException ||
+                    error is TimeoutCancellationException ||
+                    error is SocketTimeoutException ||
+                    error is InterruptedIOException ||
+                    "timed out" in lower ||
+                    "timeout" in lower ||
+                    "deadline exceeded" in lower ->
                     "Gemini request timed out. Check connection stability and retry."
                 "app check" in lower || "401" in lower || "403" in lower ->
                     "Authorization failed (HTTP 401/403). Verify your App Check token or Gemini API key permissions."
-                "http 404" in lower || "not found" in lower ->
-                    "Selected Gemini model was not found on the endpoint. Switch to a supported model in Settings > AI & API."
-                "unknownhost" in lower || "unable to resolve host" in lower || "failed to connect" in lower || "network" in lower ->
+                isModelNotFoundError(error) ->
+                    "Selected Gemini model was not found on the endpoint. Open Settings > AI & API to verify supported models."
+                "unknownhost" in lower ||
+                    "unable to resolve host" in lower ||
+                    "failed to connect" in lower ||
+                    "connectexception" in lower ||
+                    "network" in lower ->
                     "Unable to reach Gemini cloud servers. Verify your internet connection."
-                "503" in lower || "overloaded" in lower || "unavailable" in lower ->
+                "503" in lower || "500" in lower || "overloaded" in lower || "unavailable" in lower ->
                     "Gemini service is temporarily busy. Please retry shortly."
                 msg.isNotBlank() -> msg
                 else -> "Gemini AI request failed."

@@ -56,14 +56,100 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
+fun GhostDeveloperBrandingFooter(
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(GhostCrimson.copy(alpha = 0.08f))
+            .border(1.dp, GhostCrimson.copy(alpha = 0.42f), RoundedCornerShape(999.dp))
+            .padding(horizontal = 16.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(RoundedCornerShape(50))
+                .background(GhostCrimsonBright)
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = "Developed by Ali",
+            style = MaterialTheme.typography.labelMedium,
+            color = GhostWhite,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center
+        )
+    }
+}
+
+private data class SplashSparkSeed(
+    val angleRad: Float,
+    val baseRadiusFactor: Float,
+    val speedFactor: Float,
+    val radiusPx: Float,
+    val isAccent: Boolean
+)
+
+private val SPLASH_SPARK_SEEDS = List(16) { idx ->
+    val angle = (idx * (2.0 * kotlin.math.PI / 16.0)).toFloat()
+    SplashSparkSeed(
+        angleRad = angle,
+        baseRadiusFactor = 0.24f + ((idx % 4) * 0.08f),
+        speedFactor = 0.55f + ((idx % 3) * 0.22f),
+        radiusPx = if (idx % 3 == 0) 3.6f else 2.2f,
+        isAccent = idx % 2 == 0
+    )
+}
+
+@Composable
 fun SplashScreen(onFinished: () -> Unit) {
-    val scale = remember { Animatable(0.76f) }
-    val alpha = remember { Animatable(0f) }
+    val logoScale = remember { Animatable(0.82f) }
+    val contentAlpha = remember { Animatable(0f) }
+    val brandingAlpha = remember { Animatable(0f) }
+    val brandingOffsetY = remember { Animatable(14f) }
+    val sweepProgress = remember { Animatable(0f) }
+
+    val infiniteTransition = rememberInfiniteTransition(label = "ghostStartupEffects")
+    val ringPulse by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1500, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "neonRingPulse"
+    )
+    val glowBreathe by infiniteTransition.animateFloat(
+        initialValue = 0.20f,
+        targetValue = 0.42f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "neonGlowBreathe"
+    )
 
     LaunchedEffect(Unit) {
-        scale.animateTo(1f, animationSpec = spring(dampingRatio = 0.65f, stiffness = 220f))
-        alpha.animateTo(1f, animationSpec = tween(550))
-        delay(850)
+        launch {
+            logoScale.animateTo(1f, animationSpec = spring(dampingRatio = 0.68f, stiffness = 260f))
+        }
+        launch {
+            contentAlpha.animateTo(1f, animationSpec = tween(durationMillis = 480))
+        }
+        launch {
+            sweepProgress.animateTo(1f, animationSpec = tween(durationMillis = 980, easing = FastOutSlowInEasing))
+        }
+        delay(220)
+        launch {
+            brandingAlpha.animateTo(1f, animationSpec = tween(durationMillis = 420))
+        }
+        launch {
+            brandingOffsetY.animateTo(0f, animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing))
+        }
+        delay(1280)
         onFinished()
     }
 
@@ -72,12 +158,63 @@ fun SplashScreen(onFinished: () -> Unit) {
             .fillMaxSize()
             .background(GhostPureBlack)
             .drawBehind {
+                val cx = size.width / 2f
+                val cy = size.height * 0.43f
+                val baseDim = size.minDimension
+
+                // 1. Red neon ambient aura
                 drawCircle(
                     brush = Brush.radialGradient(
-                        colors = listOf(GhostCrimson.copy(alpha = 0.22f), Color.Transparent),
-                        center = Offset(size.width / 2f, size.height * 0.44f),
-                        radius = size.width * 0.65f
+                        colors = listOf(
+                            GhostCrimson.copy(alpha = glowBreathe),
+                            GhostCrimsonDeep.copy(alpha = 0.14f),
+                            Color.Transparent
+                        ),
+                        center = Offset(cx, cy),
+                        radius = baseDim * 0.68f
+                    ),
+                    center = Offset(cx, cy),
+                    radius = baseDim * 0.68f
+                )
+
+                // 2. Smooth expanding red neon energy ring
+                val ringRadius = baseDim * (0.22f + ringPulse * 0.34f)
+                drawCircle(
+                    color = GhostCrimsonBright.copy(alpha = (1f - ringPulse) * 0.42f),
+                    radius = ringRadius,
+                    center = Offset(cx, cy),
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.5.dp.toPx())
+                )
+
+                // 3. Lightweight particle embers (deterministic, zero per-frame allocations)
+                SPLASH_SPARK_SEEDS.forEach { seed ->
+                    val drift = (ringPulse * seed.speedFactor) % 1f
+                    val r = baseDim * (seed.baseRadiusFactor + drift * 0.24f)
+                    val px = cx + kotlin.math.cos(seed.angleRad) * r
+                    val py = cy + kotlin.math.sin(seed.angleRad) * r
+                    val particleAlpha = (1f - drift) * contentAlpha.value * 0.72f
+                    drawCircle(
+                        color = if (seed.isAccent) {
+                            GhostCrimsonBright.copy(alpha = particleAlpha)
+                        } else {
+                            GhostWhite.copy(alpha = particleAlpha * 0.65f)
+                        },
+                        radius = seed.radiusPx.dp.toPx(),
+                        center = Offset(px, py)
                     )
+                }
+
+                // 4. Sweeping diagonal neon light highlight
+                val sweepX = size.width * (-0.2f + sweepProgress.value * 1.4f)
+                drawLine(
+                    brush = Brush.linearGradient(
+                        colors = listOf(Color.Transparent, GhostCrimsonBright.copy(alpha = 0.22f), Color.Transparent),
+                        start = Offset(sweepX - 80f, 0f),
+                        end = Offset(sweepX + 80f, size.height * 0.75f)
+                    ),
+                    start = Offset(sweepX - 80f, 0f),
+                    end = Offset(sweepX + 80f, size.height * 0.75f),
+                    strokeWidth = 42.dp.toPx()
                 )
             }
             .systemBarsPadding(),
@@ -86,18 +223,19 @@ fun SplashScreen(onFinished: () -> Unit) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier
-                .padding(32.dp)
-                .scale(scale.value)
-                .alpha(alpha.value)
+                .padding(horizontal = 32.dp)
+                .offset(y = (-24).dp)
+                .scale(logoScale.value)
+                .alpha(contentAlpha.value)
         ) {
-            PulsingCrimsonGlowBox(active = true, modifier = Modifier.size(220.dp)) {
+            PulsingCrimsonGlowBox(active = true, modifier = Modifier.size(214.dp)) {
                 Image(
                     painter = painterResource(id = R.drawable.ghost_official_logo),
                     contentDescription = "GHOST AI Official Logo",
                     modifier = Modifier
-                        .size(188.dp)
-                        .clip(RoundedCornerShape(38.dp))
-                        .border(1.5.dp, GhostCrimson.copy(alpha = 0.85f), RoundedCornerShape(38.dp)),
+                        .size(182.dp)
+                        .clip(RoundedCornerShape(36.dp))
+                        .border(1.8.dp, GhostCrimsonBright.copy(alpha = 0.88f), RoundedCornerShape(36.dp)),
                     contentScale = ContentScale.Crop
                 )
             }
@@ -115,14 +253,26 @@ fun SplashScreen(onFinished: () -> Unit) {
                 color = GhostCrimsonBright,
                 textAlign = TextAlign.Center
             )
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(modifier = Modifier.height(22.dp))
             LinearProgressIndicator(
                 modifier = Modifier
-                    .width(180.dp)
+                    .width(172.dp)
                     .height(3.dp)
                     .clip(RoundedCornerShape(4.dp)),
-                color = GhostCrimson,
+                color = GhostCrimsonBright,
                 trackColor = GhostCharcoal
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 28.dp)
+                .offset(y = brandingOffsetY.value.dp)
+                .alpha(brandingAlpha.value)
+        ) {
+            GhostDeveloperBrandingFooter(
+                modifier = Modifier.testTag("splash_developer_branding")
             )
         }
     }
@@ -553,7 +703,11 @@ fun AuthScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+            ) {
                 TextButton(
                     onClick = onOpenSuperAdmin,
                     modifier = Modifier.testTag("auth_super_admin_button")
@@ -567,6 +721,10 @@ fun AuthScreen(
                     style = MaterialTheme.typography.labelSmall,
                     color = GhostDimGrey,
                     textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                GhostDeveloperBrandingFooter(
+                    modifier = Modifier.testTag("auth_developer_branding")
                 )
             }
         }

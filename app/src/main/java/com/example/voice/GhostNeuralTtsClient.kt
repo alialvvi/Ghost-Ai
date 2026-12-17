@@ -60,9 +60,10 @@ class GhostNeuralTtsClient(
 ) {
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(28, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(16, TimeUnit.SECONDS)
+            .writeTimeout(12, TimeUnit.SECONDS)
+            .callTimeout(18, TimeUnit.SECONDS)
             .build()
     }
 
@@ -100,6 +101,7 @@ class GhostNeuralTtsClient(
         speechRate: Float,
         onStart: () -> Unit,
         onAmplitude: (Float) -> Unit,
+        onSpectrum: (List<Float>) -> Unit = {},
         onComplete: () -> Unit
     ): Result<String> {
         stopRequested = false
@@ -121,7 +123,7 @@ class GhostNeuralTtsClient(
         return withContext(Dispatchers.IO) {
             try {
                 onStart()
-                playPcmMono(audioResult.pcm16Mono, audioResult.sampleRateHz, onAmplitude)
+                playPcmMono(audioResult.pcm16Mono, audioResult.sampleRateHz, onAmplitude, onSpectrum)
                 onComplete()
                 Result.success("${audioResult.backendUsed} (${audioResult.voiceUsed})")
             } catch (e: CancellationException) {
@@ -132,6 +134,16 @@ class GhostNeuralTtsClient(
                 Result.failure(e)
             }
         }
+    }
+
+    internal suspend fun playPcm16MonoBlocking(
+        pcmBytes: ByteArray,
+        sampleRateHz: Int,
+        onAmplitude: (Float) -> Unit,
+        onSpectrum: (List<Float>) -> Unit
+    ) = withContext(Dispatchers.IO) {
+        stopRequested = false
+        playPcmMono(pcmBytes, sampleRateHz, onAmplitude, onSpectrum)
     }
 
     private suspend fun synthesizeAudio(prompt: String, voiceName: String): SynthesizedAudio {
@@ -254,7 +266,8 @@ class GhostNeuralTtsClient(
     private fun playPcmMono(
         pcmBytes: ByteArray,
         sampleRateHz: Int,
-        onAmplitude: (Float) -> Unit
+        onAmplitude: (Float) -> Unit,
+        onSpectrum: (List<Float>) -> Unit
     ) {
         if (pcmBytes.size < 2 || stopRequested) return
 
@@ -285,22 +298,25 @@ class GhostNeuralTtsClient(
         activeTrack = track
         try {
             track.play()
-            val chunkSize = 2048
+            val chunkSize = 1024
             var offset = 0
             while (offset < pcmBytes.size && !stopRequested) {
                 val len = minOf(chunkSize, pcmBytes.size - offset)
                 val written = track.write(pcmBytes, offset, len)
                 if (written < 0) break
-                onAmplitude(computePcmRms(pcmBytes, offset, len))
+                val (rms, bands) = computePcmMetrics(pcmBytes, offset, len, bandCount = 12)
+                onAmplitude(rms)
+                onSpectrum(bands)
                 offset += len
             }
             if (!stopRequested) {
                 // Allow hardware buffer to drain cleanly
-                val tailWaitMs = ((minBuf.toFloat() / (sampleRateHz * 2f)) * 1000f).toLong().coerceIn(80L, 260L)
+                val tailWaitMs = ((minBuf.toFloat() / (sampleRateHz * 2f)) * 1000f).toLong().coerceIn(60L, 220L)
                 Thread.sleep(tailWaitMs)
             }
         } finally {
             onAmplitude(0f)
+            onSpectrum(ZERO_SPECTRUM)
             if (activeTrack === track) {
                 activeTrack = null
             }
@@ -315,25 +331,70 @@ class GhostNeuralTtsClient(
         }
     }
 
-    private fun computePcmRms(buf: ByteArray, offset: Int, len: Int): Float {
-        var sumSq = 0.0
-        var count = 0
-        var i = offset
-        while (i + 1 < offset + len) {
-            val lo = buf[i].toInt() and 0xFF
-            val hi = buf[i + 1].toInt()
-            val sample = (hi shl 8) or lo
-            val norm = sample / 32768.0
-            sumSq += norm * norm
-            count++
-            i += 2
-        }
-        if (count == 0) return 0f
-        val rms = sqrt(sumSq / count).toFloat()
-        return (rms * 3.4f).coerceIn(0.08f, 1f)
-    }
+    private fun computePcmRms(buf: ByteArray, offset: Int, len: Int): Float =
+        computePcmMetrics(buf, offset, len, bandCount = 1).first
 
     companion object {
+        internal val ZERO_SPECTRUM: List<Float> = List(12) { 0f }
+
+        internal fun computePcmMetrics(
+            buf: ByteArray,
+            offset: Int,
+            len: Int,
+            bandCount: Int = 12
+        ): Pair<Float, List<Float>> {
+            val end = minOf(buf.size, offset + len)
+            val sampleCount = (end - offset) / 2
+            if (sampleCount <= 0) return 0f to List(bandCount) { 0f }
+
+            var sumSq = 0.0
+            var lowSumSq = 0.0
+            var highSumSq = 0.0
+            var prevNorm = 0.0
+
+            val subSq = DoubleArray(bandCount)
+            val subCounts = IntArray(bandCount)
+
+            var idx = offset
+            var sampleIdx = 0
+            while (idx + 1 < end) {
+                val lo = buf[idx].toInt() and 0xFF
+                val hi = buf[idx + 1].toInt()
+                val sample = (hi shl 8) or lo
+                val norm = sample / 32768.0
+                val low = (norm + prevNorm) * 0.5
+                val high = (norm - prevNorm) * 0.7
+
+                sumSq += norm * norm
+                lowSumSq += low * low
+                highSumSq += high * high
+                prevNorm = norm
+
+                val b = ((sampleIdx * bandCount) / sampleCount).coerceIn(0, bandCount - 1)
+                subSq[b] += norm * norm
+                subCounts[b]++
+
+                idx += 2
+                sampleIdx++
+            }
+
+            val totalRms = (sqrt(sumSq / sampleCount).toFloat() * 3.8f).coerceIn(0f, 1f)
+            val lowEnergy = (sqrt(lowSumSq / sampleCount).toFloat() * 3.8f).coerceIn(0f, 1f)
+            val highEnergy = (sqrt(highSumSq / sampleCount).toFloat() * 4.2f).coerceIn(0f, 1f)
+
+            val bands = MutableList(bandCount) { b ->
+                val sliceRms = if (subCounts[b] > 0) {
+                    (sqrt(subSq[b] / subCounts[b]).toFloat() * 3.8f).coerceIn(0f, 1f)
+                } else {
+                    totalRms
+                }
+                val t = if (bandCount <= 1) 0.5f else b.toFloat() / (bandCount - 1).toFloat()
+                // Weight lower bars toward vocal chest/fundamental resonance and higher bars toward crisp consonant modulation
+                val spectralWeight = (1f - t) * lowEnergy * 0.35f + t * highEnergy * 0.35f
+                (sliceRms * 0.65f + spectralWeight).coerceIn(0f, 1f)
+            }
+            return totalRms to bands
+        }
         internal fun buildTtsPrompt(text: String, languageMode: LanguageMode, speechRate: Float): String {
             val paceHint = when {
                 speechRate < 0.88f -> "measured, relaxed conversational pace"

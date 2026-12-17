@@ -71,7 +71,11 @@ fun DashboardScreen(
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val isSpeaking by viewModel.isSpeaking.collectAsStateWithLifecycle()
     val isListening by viewModel.isListening.collectAsStateWithLifecycle()
+    val isHandsFreePaused by viewModel.isHandsFreePaused.collectAsStateWithLifecycle()
+    val voiceLoopState by viewModel.voiceLoopState.collectAsStateWithLifecycle()
     val voiceRms by viewModel.voiceRms.collectAsStateWithLifecycle()
+    val audioSpectrum by viewModel.audioSpectrum.collectAsStateWithLifecycle()
+    val voiceError by viewModel.voiceError.collectAsStateWithLifecycle()
     val streamState by viewModel.chatStreamState.collectAsStateWithLifecycle()
     val accessibilityOn by viewModel.accessibilityConnected.collectAsStateWithLifecycle()
     val visionActive by viewModel.screenCaptureActive.collectAsStateWithLifecycle()
@@ -99,6 +103,17 @@ fun DashboardScreen(
             isOnline -> GhostAssistantState.ONLINE
             else -> GhostAssistantState.OFFLINE
         }
+    }
+
+    val bgState = remember(voiceLoopState, isSpeaking, isListening, isHandsFreePaused, streamState, voiceError) {
+        resolveGhostBackgroundState(
+            voiceLoopState = voiceLoopState,
+            isSpeaking = isSpeaking,
+            isListening = isListening,
+            isHandsFreePaused = isHandsFreePaused,
+            streamState = streamState,
+            voiceError = voiceError
+        )
     }
 
     val firstName = remember {
@@ -173,16 +188,15 @@ fun DashboardScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(GhostPureBlack)
-            .drawBehind {
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(GhostCrimson.copy(alpha = 0.16f), Color.Transparent),
-                        center = Offset(size.width / 2f, size.height * 0.22f),
-                        radius = size.width * 0.78f
-                    )
-                )
-            }
     ) {
+        GhostBackgroundVisualizer(
+            state = bgState,
+            audioLevel = voiceRms,
+            audioSpectrum = audioSpectrum,
+            readabilityScrimAlpha = 0.40f,
+            centerVerticalBias = 0.28f,
+            visualizerTestTag = "dashboard_background_visualizer"
+        )
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()

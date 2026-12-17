@@ -29,7 +29,7 @@ fun CommandCenterScreen(
 ) {
     val torchEnabled by viewModel.torchEnabled.collectAsStateWithLifecycle()
     val logs by viewModel.automationLogs.collectAsStateWithLifecycle()
-    val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
+    val commandFeedback by viewModel.commandFeedback.collectAsStateWithLifecycle()
 
     var commandInput by remember { mutableStateOf("") }
     var brightnessSlider by remember { mutableFloatStateOf(70f) }
@@ -59,8 +59,12 @@ fun CommandCenterScreen(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            if (statusBanner != null) {
-                GhostSuccessBanner(message = statusBanner!!)
+            commandFeedback?.let { feedback ->
+                if (feedback.isSuccess) {
+                    GhostSuccessBanner(message = feedback.message)
+                } else {
+                    GhostErrorBanner(message = feedback.message)
+                }
             }
 
             // Natural language command bar
@@ -137,7 +141,9 @@ fun CommandCenterScreen(
                     GhostOutlinedButton("Rotate ON", { viewModel.executeDirectCommand("auto rotation on") }, Modifier.weight(1f))
                     GhostOutlinedButton("Rotate OFF", { viewModel.executeDirectCommand("auto rotation off") }, Modifier.weight(1f))
                     GhostOutlinedButton("Vibrate", {
-                        viewModel.phoneControl.setRingerMode(AudioManager.RINGER_MODE_VIBRATE)
+                        viewModel.executePhoneControlAction {
+                            viewModel.phoneControl.setRingerMode(AudioManager.RINGER_MODE_VIBRATE)
+                        }
                     }, Modifier.weight(1f))
                 }
             }
@@ -153,7 +159,7 @@ fun CommandCenterScreen(
                 )
                 Spacer(modifier = Modifier.height(10.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GhostOutlinedButton("Dialer", { viewModel.executeDirectCommand("dial ") }, Modifier.weight(1f), Icons.Outlined.Call)
+                    GhostOutlinedButton("Dialer", { viewModel.executeDirectCommand("dial") }, Modifier.weight(1f), Icons.Outlined.Call)
                     GhostOutlinedButton("Camera", { viewModel.executeDirectCommand("open camera") }, Modifier.weight(1f), Icons.Outlined.PhotoCamera)
                 }
                 Spacer(modifier = Modifier.height(8.dp))
@@ -165,6 +171,7 @@ fun CommandCenterScreen(
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(
                         listOf(
+                            SettingsPanel.MAIN_SETTINGS,
                             SettingsPanel.WIFI,
                             SettingsPanel.BLUETOOTH,
                             SettingsPanel.HOTSPOT,
@@ -177,7 +184,11 @@ fun CommandCenterScreen(
                         )
                     ) { panel ->
                         AssistChip(
-                            onClick = { viewModel.phoneControl.openSettingsPanel(panel) },
+                            onClick = {
+                                viewModel.executePhoneControlAction {
+                                    viewModel.phoneControl.openSettingsPanel(panel)
+                                }
+                            },
                             label = { Text(panel.displayName) },
                             colors = AssistChipDefaults.assistChipColors(
                                 containerColor = GhostPureBlack,
@@ -207,7 +218,11 @@ fun CommandCenterScreen(
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(filteredApps, key = { it.packageName }) { app ->
                             AssistChip(
-                                onClick = { viewModel.phoneControl.openAppByNameOrPackage(app.packageName) },
+                                onClick = {
+                                    viewModel.executePhoneControlAction {
+                                        viewModel.phoneControl.openAppByNameOrPackage(app.packageName)
+                                    }
+                                },
                                 label = { Text(app.label) },
                                 leadingIcon = { Icon(Icons.AutoMirrored.Outlined.Launch, null, modifier = Modifier.size(16.dp), tint = GhostCrimsonBright) },
                                 colors = AssistChipDefaults.assistChipColors(

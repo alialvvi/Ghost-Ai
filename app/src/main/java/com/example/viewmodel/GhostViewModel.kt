@@ -14,6 +14,7 @@ import com.example.ai.GeminiDiagnosticResult
 import com.example.ai.GhostAiRepository
 import com.example.ai.GhostPersonaFormatter
 import com.example.ai.NaturalNameThrottler
+import com.example.ai.VerifiedGeminiModel
 import com.example.automation.*
 import com.example.comms.*
 import com.example.data.local.*
@@ -49,6 +50,7 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -64,6 +66,12 @@ sealed interface AiStreamState {
     data class Streaming(val partialText: String) : AiStreamState
     data class Error(val message: String) : AiStreamState
 }
+
+data class CommandFeedbackUi(
+    val message: String,
+    val isSuccess: Boolean,
+    val openedSettingsOnly: Boolean = false
+)
 
 sealed interface PendingSensitiveAction {
     data class Call(val target: String) : PendingSensitiveAction
@@ -109,11 +117,15 @@ class GhostViewModel(
     val cloudRepo = GhostCloudRepository(appContext)
     val aiRepo = GhostAiRepository(appContext)
     val geminiApiConfig: StateFlow<GeminiApiConfigUiState> = aiRepo.keyStore.uiState
+    val verifiedPersonalModels: StateFlow<List<VerifiedGeminiModel>> = aiRepo.keyStore.verifiedPersonalModels
     val voiceEngine = GhostVoiceEngine(appContext, aiRepo.keyStore)
     val phoneControl = PhoneControlEngine(appContext)
     val comms = CommunicationsManager(appContext)
     val macroEngine = MacroEngine(phoneControl, comms, voiceEngine, database)
     private val nameThrottler = NaturalNameThrottler()
+    private var activeChatJob: Job? = null
+    private var lastSubmittedPrompt: String = ""
+    private var lastSubmittedAtMs: Long = 0L
 
     val settings: StateFlow<GhostSettings> = prefsRepo.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), GhostSettings())
@@ -169,6 +181,7 @@ class GhostViewModel(
     val isHandsFreePaused: StateFlow<Boolean> = voiceEngine.isHandsFreePaused
     val ttsReady: StateFlow<Boolean> = voiceEngine.ttsReady
     val voiceRms: StateFlow<Float> = voiceEngine.rmsDb
+    val audioSpectrum: StateFlow<List<Float>> = voiceEngine.audioSpectrum
     val partialTranscript: StateFlow<String> = voiceEngine.partialTranscript
     val availableMaleVoices: StateFlow<List<MaleVoiceOption>> = voiceEngine.availableMaleVoices
     val hasVerifiedMaleVoice: StateFlow<Boolean> = voiceEngine.hasVerifiedMaleVoice
@@ -276,6 +289,12 @@ class GhostViewModel(
     private val _geminiDiagBusy = MutableStateFlow(false)
     val geminiDiagBusy: StateFlow<Boolean> = _geminiDiagBusy.asStateFlow()
 
+    private val _modelsRefreshBusy = MutableStateFlow(false)
+    val modelsRefreshBusy: StateFlow<Boolean> = _modelsRefreshBusy.asStateFlow()
+
+    private val _commandFeedback = MutableStateFlow<CommandFeedbackUi?>(null)
+    val commandFeedback: StateFlow<CommandFeedbackUi?> = _commandFeedback.asStateFlow()
+
     fun setAiEngineMode(mode: AiEngineMode) {
         aiRepo.keyStore.setEngineMode(mode)
         _statusBanner.value = "Switched AI backend to ${mode.label}."
@@ -290,6 +309,7 @@ class GhostViewModel(
         result.onSuccess { masked ->
             _statusBanner.value = "Saved encrypted Gemini API key ($masked)."
             logDiagnostic("INFO", "GeminiAPI", "Encrypted Gemini API key saved ($masked).")
+            refreshGeminiModels()
         }
         return result
     }
@@ -301,23 +321,60 @@ class GhostViewModel(
         logDiagnostic("INFO", "GeminiAPI", "Personal Gemini API key removed from Keystore.")
     }
 
+    fun refreshGeminiModels(candidateKeyOrNull: String? = null) {
+        val rawKey = candidateKeyOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?: aiRepo.keyStore.getDecryptedApiKeyOrNull()
+        if (rawKey.isNullOrBlank()) {
+            _statusBanner.value = "Enter or save a Gemini API key to fetch verified models."
+            return
+        }
+        viewModelScope.launch {
+            _modelsRefreshBusy.value = true
+            try {
+                val models = aiRepo.fetchSupportedPersonalModels(rawKey)
+                if (models.isNotEmpty()) {
+                    val current = aiRepo.keyStore.getPersonalModelId()
+                    if (models.none { it.id.equals(current, ignoreCase = true) }) {
+                        aiRepo.keyStore.setPersonalModelId(models.first().id)
+                    }
+                    _statusBanner.value = "Verified ${models.size} supported Gemini models from official API."
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _statusBanner.value = GhostAiRepository.formatFriendlyError(e)
+            } finally {
+                _modelsRefreshBusy.value = false
+            }
+        }
+    }
+
     fun testGeminiApiConnection(candidateKeyOrNull: String? = null) {
+        if (_geminiDiagBusy.value) return
         viewModelScope.launch {
             _geminiDiagBusy.value = true
-            aiRepo.keyStore.markTesting()
-            val cfg = geminiApiConfig.value
-            val res = if (!candidateKeyOrNull.isNullOrBlank() || cfg.engineMode == AiEngineMode.PERSONAL_API_KEY) {
-                aiRepo.testPersonalApiKey(candidateKeyOrNull, cfg.personalModelId)
-            } else {
-                aiRepo.pingGemini(settings.value.aiModel)
+            try {
+                aiRepo.keyStore.markTesting()
+                val cfg = geminiApiConfig.value
+                val res = if (!candidateKeyOrNull.isNullOrBlank() || cfg.engineMode == AiEngineMode.PERSONAL_API_KEY) {
+                    aiRepo.testPersonalApiKey(candidateKeyOrNull, cfg.personalModelId)
+                } else {
+                    aiRepo.pingGemini(settings.value.aiModel)
+                }
+                _geminiDiagState.value = res
+                logDiagnostic(
+                    level = if (res.success) "INFO" else "ERROR",
+                    component = "GeminiAPI",
+                    message = "${res.modelUsed} (${res.latencyMs}ms): ${res.detail}"
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val friendly = GhostAiRepository.formatFriendlyError(e)
+                _geminiDiagState.value = GeminiDiagnosticResult(false, settings.value.aiModel, 0L, friendly)
+            } finally {
+                _geminiDiagBusy.value = false
             }
-            _geminiDiagState.value = res
-            logDiagnostic(
-                level = if (res.success) "INFO" else "ERROR",
-                component = "GeminiAPI",
-                message = "${res.modelUsed} (${res.latencyMs}ms): ${res.detail}"
-            )
-            _geminiDiagBusy.value = false
         }
     }
 
@@ -628,7 +685,16 @@ class GhostViewModel(
         val text = rawInput.trim()
         if (text.isEmpty()) return
 
-        viewModelScope.launch {
+        val now = System.currentTimeMillis()
+        if (text == lastSubmittedPrompt && (now - lastSubmittedAtMs) < 1500L && activeChatJob?.isActive == true) {
+            Log.d(TAG, "Ignored duplicate simultaneous chat request.")
+            return
+        }
+        lastSubmittedPrompt = text
+        lastSubmittedAtMs = now
+
+        activeChatJob?.cancel()
+        activeChatJob = viewModelScope.launch {
             val sid = _activeSessionId.value
             val userMsg = ChatMessageEntity(sessionId = sid, role = "user", content = text)
             database.chatDao().insertMessage(userMsg)
@@ -636,7 +702,10 @@ class GhostViewModel(
             val parsed = GhostCommandInterpreter.parse(text)
             if (parsed !is CommandIntent.GeneralAiQuery) {
                 val handled = executeInterpretedCommand(parsed, sid, speakReply)
-                if (handled) return@launch
+                if (handled) {
+                    _chatStreamState.value = AiStreamState.Idle
+                    return@launch
+                }
             }
 
             val cfg = settings.value
@@ -664,7 +733,7 @@ class GhostViewModel(
                 return@launch
             }
 
-            // Route to Gemini AI Logic with streaming + split-timeout failover
+            // Route to Gemini AI Logic with streaming + split-timeout failover & model recovery
             _chatStreamState.value = AiStreamState.Loading
             val history = database.chatDao().getMessagesOnce(sid)
             val mems = database.memoryDao().getAllOnce()
@@ -693,27 +762,44 @@ class GhostViewModel(
                     languageMode = cfg.languageMode,
                     memories = mems,
                     history = history.dropLast(1),
-                    userPrompt = text
+                    userPrompt = text,
+                    onModelRecovered = { recoveredModel ->
+                        logDiagnostic("INFO", "GeminiAPI", "Auto-switched to verified model: $recoveredModel")
+                        if (geminiApiConfig.value.engineMode == AiEngineMode.FIREBASE_AI_LOGIC &&
+                            settings.value.aiModel != recoveredModel
+                        ) {
+                            updateSettings { it.copy(aiModel = recoveredModel) }
+                        }
+                    }
                 ).collect { accumulated ->
                     finalReply = accumulated
                     _chatStreamState.value = AiStreamState.Streaming(accumulated)
                 }
 
-                if (cfg.userNickname.isNotBlank() && finalReply.contains(cfg.userNickname, ignoreCase = true)) {
+                val cleanReply = finalReply.trim()
+                if (cleanReply.isEmpty()) {
+                    throw IllegalStateException("Gemini returned an empty response.")
+                }
+
+                if (cfg.userNickname.isNotBlank() && cleanReply.contains(cfg.userNickname, ignoreCase = true)) {
                     nameThrottler.recordExternalNamedReply()
                 }
                 database.chatDao().insertMessage(
-                    ChatMessageEntity(sessionId = sid, role = "model", content = finalReply)
+                    ChatMessageEntity(sessionId = sid, role = "model", content = cleanReply)
                 )
-                GhostCompanionBus.updateReply(finalReply)
-                updateSessionPreview(sid, finalReply)
+                GhostCompanionBus.updateReply(cleanReply)
+                updateSessionPreview(sid, cleanReply)
                 _chatStreamState.value = AiStreamState.Idle
-                if (speakReply && finalReply.isNotBlank()) {
-                    voiceEngine.speak(finalReply)
+                if (speakReply) {
+                    voiceEngine.speak(cleanReply)
                 } else {
                     voiceEngine.notifyHandsFreeCycleCompleteWithoutSpeech()
                 }
             } catch (e: CancellationException) {
+                if (_chatStreamState.value is AiStreamState.Loading || _chatStreamState.value is AiStreamState.Streaming) {
+                    _chatStreamState.value = AiStreamState.Idle
+                }
+                voiceEngine.notifyHandsFreeCycleCompleteWithoutSpeech()
                 throw e
             } catch (e: Exception) {
                 val msg = GhostAiRepository.formatFriendlyError(e)
@@ -728,6 +814,10 @@ class GhostViewModel(
                     )
                 )
                 voiceEngine.notifyHandsFreeCycleCompleteWithoutSpeech()
+            } finally {
+                if (_chatStreamState.value is AiStreamState.Loading || _chatStreamState.value is AiStreamState.Streaming) {
+                    _chatStreamState.value = AiStreamState.Idle
+                }
             }
         }
     }
@@ -750,107 +840,137 @@ class GhostViewModel(
         sessionId: String?,
         speakReply: Boolean
     ): Boolean {
-        val outcomeText: String = when (intent) {
-            is CommandIntent.VolumeUp -> phoneControl.volumeUp().message
-            is CommandIntent.VolumeDown -> phoneControl.volumeDown().message
-            is CommandIntent.Mute -> phoneControl.muteVolume().message
-            is CommandIntent.Unmute -> phoneControl.unmuteVolume().message
-            is CommandIntent.SetBrightness -> phoneControl.setBrightnessPercent(intent.percent).message
-            is CommandIntent.SetDnd -> phoneControl.setDoNotDisturb(intent.enabled).message
-            is CommandIntent.SetAutoRotate -> phoneControl.setAutoRotation(intent.enabled).message
-            is CommandIntent.SetRinger -> phoneControl.setRingerMode(intent.mode).message
-            is CommandIntent.WakeScreen -> phoneControl.wakeScreenBriefly().message
-            is CommandIntent.ToggleFlashlight -> phoneControl.toggleFlashlight(intent.enable).message
-            is CommandIntent.OpenApp -> phoneControl.openAppByNameOrPackage(intent.target).message
-            is CommandIntent.OpenDialer -> phoneControl.launchDialer(intent.number).message
-            is CommandIntent.OpenCamera -> phoneControl.launchSystemCamera().message
-            is CommandIntent.TakeScreenshot -> phoneControl.takeScreenshotWithConsent().message
-            is CommandIntent.OpenNotifications -> phoneControl.openNotificationShade().message
-            is CommandIntent.OpenQuickSettings -> phoneControl.openQuickSettings().message
-            is CommandIntent.OpenSettings -> phoneControl.openSettingsPanel(intent.panel).message
+        val outcome: ActionOutcome = when (intent) {
+            is CommandIntent.VolumeUp -> phoneControl.volumeUp()
+            is CommandIntent.VolumeDown -> phoneControl.volumeDown()
+            is CommandIntent.Mute -> phoneControl.muteVolume()
+            is CommandIntent.Unmute -> phoneControl.unmuteVolume()
+            is CommandIntent.SetBrightness -> phoneControl.setBrightnessPercent(intent.percent)
+            is CommandIntent.SetDnd -> phoneControl.setDoNotDisturb(intent.enabled)
+            is CommandIntent.SetAutoRotate -> phoneControl.setAutoRotation(intent.enabled)
+            is CommandIntent.SetRinger -> phoneControl.setRingerMode(intent.mode)
+            is CommandIntent.WakeScreen -> phoneControl.wakeScreenBriefly()
+            is CommandIntent.ToggleFlashlight -> phoneControl.toggleFlashlight(intent.enable)
+            is CommandIntent.OpenApp -> phoneControl.openAppByNameOrPackage(intent.target)
+            is CommandIntent.OpenDialer -> phoneControl.launchDialer(intent.number)
+            is CommandIntent.OpenCamera -> phoneControl.launchSystemCamera()
+            is CommandIntent.TakeScreenshot -> phoneControl.takeScreenshotWithConsent()
+            is CommandIntent.OpenNotifications -> phoneControl.openNotificationShade()
+            is CommandIntent.OpenQuickSettings -> phoneControl.openQuickSettings()
+            is CommandIntent.OpenSettings -> phoneControl.openSettingsPanel(intent.panel)
 
-            is CommandIntent.Back -> accessibilityCall { it.performBack() } ?: "Accessibility Service not enabled."
-            is CommandIntent.Home -> accessibilityCall { it.performHome() } ?: "Accessibility Service not enabled."
-            is CommandIntent.Recents -> accessibilityCall { it.performRecents() } ?: "Accessibility Service not enabled."
-            is CommandIntent.ScrollDown -> accessibilityCall { it.scrollDown() } ?: "Accessibility Service not enabled."
-            is CommandIntent.ScrollUp -> accessibilityCall { it.scrollUp() } ?: "Accessibility Service not enabled."
-            is CommandIntent.SwipeLeft -> accessibilityCall { it.swipeLeft() } ?: "Accessibility Service not enabled."
-            is CommandIntent.SwipeRight -> accessibilityCall { it.swipeRight() } ?: "Accessibility Service not enabled."
-            is CommandIntent.ClearText -> accessibilityCall { it.clearFocusedText() } ?: "Accessibility Service not enabled."
-            is CommandIntent.DeleteLastWord -> accessibilityCall { it.deleteLastWord() } ?: "Accessibility Service not enabled."
-            is CommandIntent.TypeText -> accessibilityCall { it.typeText(intent.text) } ?: "Accessibility Service not enabled."
-            is CommandIntent.TapText -> accessibilityCall { it.clickByText(intent.target) } ?: "Accessibility Service not enabled."
-            is CommandIntent.TapBadge -> accessibilityCall { it.clickByBadgeNumber(intent.number) } ?: "Accessibility Service not enabled."
-            is CommandIntent.ReadScreen -> GhostAccessibilityService.instance?.readAccessibleScreenText()
-                ?: "Accessibility Service not enabled. Enable it in Permission Manager."
+            is CommandIntent.Back -> accessibilityCallOutcome { it.performBack() }
+            is CommandIntent.Home -> accessibilityCallOutcome { it.performHome() }
+            is CommandIntent.Recents -> accessibilityCallOutcome { it.performRecents() }
+            is CommandIntent.ScrollDown -> accessibilityCallOutcome { it.scrollDown() }
+            is CommandIntent.ScrollUp -> accessibilityCallOutcome { it.scrollUp() }
+            is CommandIntent.SwipeLeft -> accessibilityCallOutcome { it.swipeLeft() }
+            is CommandIntent.SwipeRight -> accessibilityCallOutcome { it.swipeRight() }
+            is CommandIntent.ClearText -> accessibilityCallOutcome { it.clearFocusedText() }
+            is CommandIntent.DeleteLastWord -> accessibilityCallOutcome { it.deleteLastWord() }
+            is CommandIntent.TypeText -> accessibilityCallOutcome { it.typeText(intent.text) }
+            is CommandIntent.TapText -> accessibilityCallOutcome { it.clickByText(intent.target) }
+            is CommandIntent.TapBadge -> accessibilityCallOutcome { it.clickByBadgeNumber(intent.number) }
+            is CommandIntent.ReadScreen -> {
+                val svc = GhostAccessibilityService.instance
+                if (svc == null) {
+                    ActionOutcome(false, "Accessibility Service not enabled. Enable GHOST AI in Accessibility Settings.")
+                } else {
+                    val txt = svc.readAccessibleScreenText()
+                    if (txt.isBlank()) ActionOutcome(false, "No readable text found on the active screen.")
+                    else ActionOutcome(true, txt)
+                }
+            }
             is CommandIntent.StopAutomation -> {
                 macroEngine.requestStop()
                 GhostAccessibilityService.instance?.stopAutomation()
-                "Automation halted."
+                ActionOutcome(true, "Automation halted.")
             }
 
             is CommandIntent.RememberFact -> {
-                val fact = MemoryFactEntity(
-                    category = MemoryCategory.PERSONAL.name,
-                    title = intent.text.take(48),
-                    content = intent.text,
-                    tagsCsv = "assistant, saved"
-                )
-                saveMemoryFact(fact)
-                "Remembered under Personal memory: \"${intent.text}\""
+                if (intent.text.isBlank()) {
+                    ActionOutcome(false, "Specify what fact should be remembered.")
+                } else {
+                    val fact = MemoryFactEntity(
+                        category = MemoryCategory.PERSONAL.name,
+                        title = intent.text.take(48),
+                        content = intent.text,
+                        tagsCsv = "assistant, saved"
+                    )
+                    saveMemoryFact(fact)
+                    ActionOutcome(true, "Remembered under Personal memory: \"${intent.text}\"")
+                }
             }
             is CommandIntent.ForgetFact -> {
                 val removed = database.memoryDao().deleteMatching(intent.query)
-                "Removed $removed memory record(s) matching \"${intent.query}\"."
+                if (removed > 0) ActionOutcome(true, "Removed $removed memory record(s) matching \"${intent.query}\".")
+                else ActionOutcome(false, "No saved memory records matched \"${intent.query}\".")
             }
             is CommandIntent.SearchMemory -> {
                 val found = database.memoryDao().search(intent.query)
-                if (found.isEmpty()) "No saved facts matched \"${intent.query}\"."
-                else "Found ${found.size} memory fact(s):\n" + found.joinToString("\n") { "• [${it.category}] ${it.title}: ${it.content}" }
+                if (found.isEmpty()) ActionOutcome(false, "No saved facts matched \"${intent.query}\".")
+                else ActionOutcome(true, "Found ${found.size} memory fact(s):\n" + found.joinToString("\n") { "• [${it.category}] ${it.title}: ${it.content}" })
             }
             is CommandIntent.ShowMemory -> {
                 val all = database.memoryDao().getAllOnce()
-                if (all.isEmpty()) "Your long-term memory is empty."
-                else "Saved Memory (${all.size}):\n" + all.take(10).joinToString("\n") { "• [${it.category}] ${it.title}: ${it.content}" }
+                if (all.isEmpty()) ActionOutcome(false, "Your long-term memory is empty.")
+                else ActionOutcome(true, "Saved Memory (${all.size}):\n" + all.take(10).joinToString("\n") { "• [${it.category}] ${it.title}: ${it.content}" })
             }
             is CommandIntent.CreateNote -> {
-                val note = NoteEntity(title = intent.content.take(40), content = intent.content)
-                saveNote(note)
-                "Saved note: \"${note.title}\""
+                if (intent.content.isBlank()) {
+                    ActionOutcome(false, "Note text cannot be empty.")
+                } else {
+                    val note = NoteEntity(title = intent.content.take(40), content = intent.content)
+                    saveNote(note)
+                    ActionOutcome(true, "Saved note: \"${note.title}\"")
+                }
             }
             is CommandIntent.CreateTask -> {
-                val task = TaskEntity(title = intent.title)
-                saveTask(task)
-                "Added task: \"${task.title}\""
+                if (intent.title.isBlank()) {
+                    ActionOutcome(false, "Task title cannot be empty.")
+                } else {
+                    val task = TaskEntity(title = intent.title)
+                    saveTask(task)
+                    ActionOutcome(true, "Added task: \"${task.title}\"")
+                }
             }
             is CommandIntent.RunMacro -> {
                 val target = macros.value.firstOrNull { it.name.contains(intent.macroName, ignoreCase = true) }
                 if (target != null) {
                     triggerMacro(target)
-                    "Dispatched macro: ${target.name}"
+                    ActionOutcome(true, "Dispatched macro: ${target.name}")
                 } else {
-                    "Macro \"${intent.macroName}\" not found."
+                    ActionOutcome(false, "Macro \"${intent.macroName}\" not found.")
                 }
             }
 
             is CommandIntent.ConfirmCall -> {
                 _pendingSensitiveAction.value = PendingSensitiveAction.Call(intent.target)
-                "Confirmation required before calling ${intent.target}."
+                ActionOutcome(true, "Confirmation required before calling ${intent.target}.")
             }
             is CommandIntent.ConfirmWhatsApp -> {
                 _pendingSensitiveAction.value = PendingSensitiveAction.WhatsApp(intent.target, intent.message)
-                "Confirmation required before opening WhatsApp for ${intent.target}."
+                ActionOutcome(true, "Confirmation required before opening WhatsApp for ${intent.target}.")
             }
             is CommandIntent.ConfirmSms -> {
                 _pendingSensitiveAction.value = PendingSensitiveAction.Sms(intent.target, intent.message)
-                "Confirmation required before sending SMS to ${intent.target}."
+                ActionOutcome(true, "Confirmation required before sending SMS to ${intent.target}.")
             }
-            is CommandIntent.SearchWeb -> phoneControl.openWebSearch(intent.query).message
-            is CommandIntent.SearchYouTube -> phoneControl.openYouTubeSearch(intent.query).message
+            is CommandIntent.SearchWeb -> phoneControl.openWebSearch(intent.query)
+            is CommandIntent.SearchYouTube -> phoneControl.openYouTubeSearch(intent.query)
             CommandIntent.GeneralAiQuery -> return false
         }
 
-        val rawOutcome = outcomeText
+        recordCommandOutcome(outcome, sessionId, speakReply)
+        return true
+    }
+
+    private suspend fun recordCommandOutcome(
+        outcome: ActionOutcome,
+        sessionId: String?,
+        speakReply: Boolean
+    ) {
+        val rawOutcome = outcome.message
         val cfg = settings.value
         val personalizedOutcome = GhostPersonaFormatter.personalizeCommandOutcome(
             outcome = rawOutcome,
@@ -861,11 +981,18 @@ class GhostViewModel(
 
         GhostCompanionBus.updateReply(personalizedOutcome)
 
+        val logStatus = when {
+            !outcome.success && outcome.openedSettingsOnly -> "RESTRICTED"
+            !outcome.success -> "FAILED"
+            outcome.openedSettingsOnly -> "PANEL_OPENED"
+            else -> "SUCCESS"
+        }
+
         database.macroDao().insertLog(
             AutomationLogEntity(
                 source = "COMMAND",
                 summary = personalizedOutcome.take(220),
-                status = if (rawOutcome.contains("not enabled", true) || rawOutcome.contains("panel", true)) "RESTRICTED" else "SUCCESS"
+                status = logStatus
             )
         )
 
@@ -875,28 +1002,51 @@ class GhostViewModel(
                     sessionId = sessionId,
                     role = "model",
                     content = personalizedOutcome,
-                    actionSummary = "Command Router"
+                    actionSummary = if (outcome.success) "Command Router" else "Command Router ($logStatus)"
                 )
             )
             updateSessionPreview(sessionId, personalizedOutcome)
         }
+        _commandFeedback.value = CommandFeedbackUi(
+            message = personalizedOutcome,
+            isSuccess = outcome.success,
+            openedSettingsOnly = outcome.openedSettingsOnly
+        )
         _statusBanner.value = personalizedOutcome
         if (speakReply) voiceEngine.speak(personalizedOutcome)
         else voiceEngine.notifyHandsFreeCycleCompleteWithoutSpeech()
-        return true
     }
 
-    private fun accessibilityCall(block: (GhostAccessibilityService) -> Boolean): String? {
-        val svc = GhostAccessibilityService.instance ?: return null
+    private fun accessibilityCallOutcome(block: (GhostAccessibilityService) -> Boolean): ActionOutcome {
+        val svc = GhostAccessibilityService.instance
+            ?: return ActionOutcome(false, "Accessibility Service not enabled. Enable GHOST AI Accessibility Service first.")
         val ok = block(svc)
-        return if (ok) "Accessibility action executed." else "Target element or gesture was unavailable on the current screen."
+        return if (ok) {
+            ActionOutcome(true, "Accessibility action executed.")
+        } else {
+            ActionOutcome(false, "Target element or gesture was unavailable on the current screen.")
+        }
+    }
+
+    fun executePhoneControlAction(block: () -> ActionOutcome) {
+        viewModelScope.launch {
+            val outcome = block()
+            recordCommandOutcome(outcome, sessionId = null, speakReply = settings.value.autoSpeakReplies)
+        }
     }
 
     fun executeDirectCommand(commandText: String) {
+        val clean = commandText.trim()
+        if (clean.isEmpty()) return
         viewModelScope.launch {
-            val parsed = GhostCommandInterpreter.parse(commandText)
+            val parsed = GhostCommandInterpreter.parse(clean)
             if (parsed is CommandIntent.GeneralAiQuery) {
-                _statusBanner.value = "Use AI Chat for open-ended queries, or enter a device/accessibility command (e.g., 'volume up', 'open settings', 'scroll down')."
+                val msg = "Unsupported device command \"$clean\". Use AI Chat for open-ended queries, or enter a valid command (e.g., 'volume up', 'dial', 'open settings', 'battery settings', 'scroll down')."
+                database.macroDao().insertLog(
+                    AutomationLogEntity(source = "COMMAND", summary = msg.take(220), status = "UNSUPPORTED")
+                )
+                _commandFeedback.value = CommandFeedbackUi(message = msg, isSuccess = false)
+                _statusBanner.value = msg
             } else {
                 executeInterpretedCommand(parsed, null, settings.value.autoSpeakReplies)
             }
@@ -909,17 +1059,24 @@ class GhostViewModel(
         viewModelScope.launch {
             when (pending) {
                 is PendingSensitiveAction.Call -> {
-                    _statusBanner.value = comms.initiateCallAfterConfirmation(pending.target).message
+                    val res = comms.initiateCallAfterConfirmation(pending.target)
+                    _commandFeedback.value = CommandFeedbackUi(res.message, res.success)
+                    _statusBanner.value = res.message
                 }
                 is PendingSensitiveAction.WhatsApp -> {
-                    _statusBanner.value = comms.launchWhatsApp(pending.target, pending.message).message
+                    val res = comms.launchWhatsApp(pending.target, pending.message)
+                    _commandFeedback.value = CommandFeedbackUi(res.message, res.success)
+                    _statusBanner.value = res.message
                 }
                 is PendingSensitiveAction.Sms -> {
-                    _statusBanner.value = comms.sendSmsAfterConfirmation(pending.target, pending.message).message
+                    val res = comms.sendSmsAfterConfirmation(pending.target, pending.message)
+                    _commandFeedback.value = CommandFeedbackUi(res.message, res.success)
+                    _statusBanner.value = res.message
                 }
                 is PendingSensitiveAction.RunMacro -> {
                     val report = macroEngine.runMacro(pending.macro, settings.value)
                     _lastMacroReport.value = report
+                    _commandFeedback.value = CommandFeedbackUi("Completed ${report.macroName}", !report.cancelled)
                     _statusBanner.value = "Completed ${report.macroName}"
                 }
             }
@@ -930,9 +1087,25 @@ class GhostViewModel(
         _pendingSensitiveAction.value = null
     }
 
-    // Voice Controls
+    // Voice Controls (single-turn from AI Chat mic button vs continuous Hands-Free orb/service)
     fun startVoiceListening() {
-        startHandsFreeListening()
+        if (settings.value.micMuted || GhostCompanionBus.isMicMuted.value) {
+            val msg = "Microphone is muted in Floating Companion / Voice controls."
+            _statusBanner.value = msg
+            GhostCompanionBus.updateState(CompanionOrbState.PAUSED, "Microphone muted", msg)
+            return
+        }
+        val cfg = settings.value
+        voiceEngine.startListening(
+            languageMode = cfg.languageMode,
+            onFinalResult = { spoken ->
+                GhostCompanionBus.updateTranscript(spoken)
+                sendUserMessage(spoken, speakReply = settings.value.autoSpeakReplies)
+            },
+            onError = { err ->
+                _statusBanner.value = err
+            }
+        )
     }
 
     fun startHandsFreeListening() {
@@ -950,7 +1123,7 @@ class GhostViewModel(
             wakeWord = cfg.wakeWord,
             onCommandRecognized = { command ->
                 GhostCompanionBus.updateTranscript(command)
-                sendUserMessage(command, speakReply = true)
+                sendUserMessage(command, speakReply = settings.value.autoSpeakReplies)
             },
             onError = { err ->
                 _statusBanner.value = err
@@ -991,15 +1164,40 @@ class GhostViewModel(
     fun stopVoiceListening() = stopHandsFreeListening()
     fun interruptVoiceSpeaking() = voiceEngine.interruptSpeaking()
 
+    fun stopVoicePlaybackAndListening() {
+        voiceEngine.interruptSpeaking()
+        stopHandsFreeListening()
+        _statusBanner.value = "Voice playback and listening stopped."
+    }
+
+    fun setAutoSpeakReplies(enabled: Boolean) {
+        if (!enabled) {
+            voiceEngine.interruptSpeaking()
+        }
+        viewModelScope.launch {
+            prefsRepo.updateSettings { it.copy(autoSpeakReplies = enabled) }
+            _statusBanner.value = if (enabled) {
+                "Speaker voice replies enabled."
+            } else {
+                "Speaker voice replies turned OFF."
+            }
+        }
+    }
+
+    fun toggleAutoSpeakReplies() {
+        setAutoSpeakReplies(!settings.value.autoSpeakReplies)
+    }
+
     fun toggleMicMute() {
         val next = !settings.value.micMuted
+        if (next) {
+            voiceEngine.interruptSpeaking()
+            voiceEngine.pauseHandsFree()
+        }
         viewModelScope.launch {
             prefsRepo.updateSettings { it.copy(micMuted = next) }
             GhostCompanionBus.setMicMuted(appContext, next)
-            if (next) {
-                voiceEngine.pauseHandsFree()
-            }
-            _statusBanner.value = if (next) "Microphone muted." else "Microphone unmuted."
+            _statusBanner.value = if (next) "Audio muted and playback stopped." else "Microphone unmuted."
         }
     }
 

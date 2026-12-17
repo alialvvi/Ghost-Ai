@@ -22,6 +22,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
@@ -49,6 +50,23 @@ fun AiChatScreen(
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
     val isListening by viewModel.isListening.collectAsStateWithLifecycle()
     val isSpeaking by viewModel.isSpeaking.collectAsStateWithLifecycle()
+    val isHandsFreeActive by viewModel.isHandsFreeActive.collectAsStateWithLifecycle()
+    val isHandsFreePaused by viewModel.isHandsFreePaused.collectAsStateWithLifecycle()
+    val voiceLoopState by viewModel.voiceLoopState.collectAsStateWithLifecycle()
+    val voiceRms by viewModel.voiceRms.collectAsStateWithLifecycle()
+    val audioSpectrum by viewModel.audioSpectrum.collectAsStateWithLifecycle()
+    val voiceError by viewModel.voiceError.collectAsStateWithLifecycle()
+
+    val bgState = remember(voiceLoopState, isSpeaking, isListening, isHandsFreePaused, streamState, voiceError) {
+        resolveGhostBackgroundState(
+            voiceLoopState = voiceLoopState,
+            isSpeaking = isSpeaking,
+            isListening = isListening,
+            isHandsFreePaused = isHandsFreePaused,
+            streamState = streamState,
+            voiceError = voiceError
+        )
+    }
 
     var inputText by remember { mutableStateOf("") }
     var showModelMenu by remember { mutableStateOf(false) }
@@ -67,12 +85,26 @@ fun AiChatScreen(
         }
     }
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(GhostPureBlack)
-            .navigationBarsPadding()
     ) {
+        GhostBackgroundVisualizer(
+            state = bgState,
+            audioLevel = voiceRms,
+            audioSpectrum = audioSpectrum,
+            readabilityScrimAlpha = 0.44f,
+            centerVerticalBias = 0.40f,
+            visualizerTestTag = "chat_background_visualizer"
+        )
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Transparent)
+                .navigationBarsPadding()
+        ) {
         GhostTopBar(
             title = "AI Brain",
             subtitle = "${settings.aiModel} • ${settings.languageMode.label}",
@@ -232,6 +264,100 @@ fun AiChatScreen(
             }
         }
 
+        // Speaker ON/OFF, Mute/Unmute & Stop Controls
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(GhostObsidian.copy(alpha = 0.92f))
+                .border(1.dp, GhostSurfaceBorder.copy(alpha = 0.6f))
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            FilterChip(
+                selected = settings.autoSpeakReplies,
+                onClick = { viewModel.toggleAutoSpeakReplies() },
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("chat_speaker_toggle"),
+                leadingIcon = {
+                    Icon(
+                        imageVector = if (settings.autoSpeakReplies) Icons.Outlined.VolumeUp else Icons.Outlined.VolumeOff,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                label = {
+                    Text(
+                        text = if (settings.autoSpeakReplies) "Speaker ON" else "Speaker OFF",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = GhostCrimsonSubtle,
+                    selectedLabelColor = GhostWhite,
+                    selectedLeadingIconColor = GhostCrimsonBright,
+                    containerColor = GhostCharcoal,
+                    labelColor = GhostSilver,
+                    iconColor = GhostSilver
+                )
+            )
+
+            FilterChip(
+                selected = settings.micMuted,
+                onClick = { viewModel.toggleMicMute() },
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("chat_mute_toggle"),
+                leadingIcon = {
+                    Icon(
+                        imageVector = if (settings.micMuted) Icons.Outlined.MicOff else Icons.Outlined.MicNone,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                label = {
+                    Text(
+                        text = if (settings.micMuted) "Unmute" else "Mute",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = GhostCrimsonDeep,
+                    selectedLabelColor = GhostWhite,
+                    selectedLeadingIconColor = GhostWhite,
+                    containerColor = GhostCharcoal,
+                    labelColor = GhostSilver,
+                    iconColor = GhostSilver
+                )
+            )
+
+            Spacer(modifier = Modifier.weight(1f))
+
+            FilledTonalButton(
+                enabled = isSpeaking || isListening || isHandsFreeActive,
+                onClick = { viewModel.stopVoicePlaybackAndListening() },
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("chat_stop_voice_button"),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = GhostCrimson,
+                    contentColor = GhostWhite,
+                    disabledContainerColor = GhostCharcoal,
+                    disabledContentColor = GhostDimGrey
+                )
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.StopCircle,
+                    contentDescription = "Stop Voice Playback",
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Stop", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+
         // Input Composer Bar
         Row(
             modifier = Modifier
@@ -246,6 +372,7 @@ fun AiChatScreen(
                     onClick = { viewModel.interruptVoiceSpeaking() },
                     modifier = Modifier
                         .size(48.dp)
+                        .testTag("chat_interrupt_speaking_button")
                         .clip(CircleShape)
                         .background(GhostCrimsonDeep)
                 ) {
@@ -293,10 +420,12 @@ fun AiChatScreen(
 
             Spacer(modifier = Modifier.width(8.dp))
 
+            val isBusySending = streamState is AiStreamState.Loading
             IconButton(
+                enabled = !isBusySending,
                 onClick = {
                     val toSend = inputText.trim()
-                    if (toSend.isNotEmpty()) {
+                    if (toSend.isNotEmpty() && !isBusySending) {
                         inputText = ""
                         viewModel.sendUserMessage(toSend)
                     }
@@ -305,10 +434,11 @@ fun AiChatScreen(
                     .size(48.dp)
                     .testTag("chat_send_button")
                     .clip(CircleShape)
-                    .background(GhostCrimson)
+                    .background(if (isBusySending) GhostCharcoal else GhostCrimson)
             ) {
                 Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = "Send Message", tint = GhostWhite)
             }
+        }
         }
     }
 }

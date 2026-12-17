@@ -33,6 +33,12 @@ enum class ApiConnectionState(val badgeLabel: String) {
     FAILED("CONNECTION ERROR")
 }
 
+data class VerifiedGeminiModel(
+    val id: String,
+    val displayName: String,
+    val description: String
+)
+
 data class GeminiApiConfigUiState(
     val engineMode: AiEngineMode = AiEngineMode.FIREBASE_AI_LOGIC,
     val hasSavedKey: Boolean = false,
@@ -42,13 +48,54 @@ data class GeminiApiConfigUiState(
     val statusDetail: String = "Using Firebase AI Logic with App Check attestation.",
     val lastLatencyMs: Long = 0L,
     val lastTestedModel: String = "",
-    val lastTestedAtMillis: Long = 0L
+    val lastTestedAtMillis: Long = 0L,
+    val modelsVerifiedFromApi: Boolean = false
 )
 
 class GeminiKeyStore(context: Context) {
 
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private val _verifiedPersonalModels = MutableStateFlow(readVerifiedModelsFromPrefs())
+    val verifiedPersonalModels: StateFlow<List<VerifiedGeminiModel>> = _verifiedPersonalModels.asStateFlow()
+
+    private fun defaultPersonalModelsList(): List<VerifiedGeminiModel> =
+        PERSONAL_GEMINI_MODELS.map { (id, desc) ->
+            VerifiedGeminiModel(id = id, displayName = id, description = desc)
+        }
+
+    private fun readVerifiedModelsFromPrefs(): List<VerifiedGeminiModel> {
+        val raw = prefs.getString(KEY_VERIFIED_MODELS_CSV, null)?.trim().orEmpty()
+        if (raw.isEmpty()) return defaultPersonalModelsList()
+        val parsed = raw.split("|")
+            .mapNotNull { entry ->
+                val parts = entry.split("::", limit = 3)
+                val id = parts.getOrNull(0)?.trim().orEmpty()
+                if (id.isEmpty()) null
+                else VerifiedGeminiModel(
+                    id = id,
+                    displayName = parts.getOrNull(1)?.trim().orEmpty().ifBlank { id },
+                    description = parts.getOrNull(2)?.trim().orEmpty().ifBlank { "Verified via Gemini API /v1beta/models" }
+                )
+            }
+        return parsed.ifEmpty { defaultPersonalModelsList() }
+    }
+
+    fun updateVerifiedPersonalModels(models: List<VerifiedGeminiModel>) {
+        if (models.isEmpty()) return
+        val serialized = models.take(12).joinToString("|") { m ->
+            val safeDisplay = m.displayName.replace("|", " ").replace("::", " ")
+            val safeDesc = m.description.replace("|", " ").replace("::", " ")
+            "${m.id}::$safeDisplay::$safeDesc"
+        }
+        prefs.edit()
+            .putString(KEY_VERIFIED_MODELS_CSV, serialized)
+            .putBoolean(KEY_MODELS_FROM_API, true)
+            .apply()
+        _verifiedPersonalModels.value = models.take(12)
+        refresh()
+    }
 
     private val _uiState = MutableStateFlow(readStateFromPrefs())
     val uiState: StateFlow<GeminiApiConfigUiState> = _uiState.asStateFlow()
@@ -85,7 +132,8 @@ class GeminiKeyStore(context: Context) {
             statusDetail = detail,
             lastLatencyMs = prefs.getLong(KEY_LAST_LATENCY, 0L),
             lastTestedModel = prefs.getString(KEY_LAST_MODEL, "").orEmpty(),
-            lastTestedAtMillis = prefs.getLong(KEY_LAST_TESTED_AT, 0L)
+            lastTestedAtMillis = prefs.getLong(KEY_LAST_TESTED_AT, 0L),
+            modelsVerifiedFromApi = prefs.getBoolean(KEY_MODELS_FROM_API, false)
         )
     }
 
@@ -120,7 +168,7 @@ class GeminiKeyStore(context: Context) {
     }
 
     fun setPersonalModelId(modelId: String) {
-        val clean = modelId.trim().ifBlank { "gemini-2.5-flash" }
+        val clean = modelId.removePrefix("models/").trim().ifBlank { "gemini-2.5-flash" }
         prefs.edit().putString(KEY_PERSONAL_MODEL, clean).apply()
         refresh()
     }
@@ -156,6 +204,8 @@ class GeminiKeyStore(context: Context) {
             .remove(KEY_IV)
             .remove(KEY_USED_KEYSTORE)
             .remove(KEY_MASKED_PREVIEW)
+            .remove(KEY_VERIFIED_MODELS_CSV)
+            .remove(KEY_MODELS_FROM_API)
             .putString(KEY_ENGINE_MODE, AiEngineMode.FIREBASE_AI_LOGIC.name)
             .putString(KEY_CONN_STATUS, ApiConnectionState.READY_KEYLESS.name)
             .putString(KEY_CONN_DETAIL, "Personal Gemini API key removed. Reverted to Firebase AI Logic.")
@@ -163,6 +213,7 @@ class GeminiKeyStore(context: Context) {
             .remove(KEY_LAST_MODEL)
             .remove(KEY_LAST_TESTED_AT)
             .apply()
+        _verifiedPersonalModels.value = defaultPersonalModelsList()
         refresh()
     }
 
@@ -301,6 +352,8 @@ class GeminiKeyStore(context: Context) {
         private const val KEY_LAST_LATENCY = "last_latency_ms"
         private const val KEY_LAST_MODEL = "last_tested_model"
         private const val KEY_LAST_TESTED_AT = "last_tested_at"
+        private const val KEY_VERIFIED_MODELS_CSV = "verified_personal_models_csv"
+        private const val KEY_MODELS_FROM_API = "verified_models_from_api"
 
         val PERSONAL_GEMINI_MODELS = listOf(
             "gemini-2.5-flash" to "Gemini 2.5 Flash (Recommended for AI Studio keys)",

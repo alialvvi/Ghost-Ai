@@ -280,9 +280,9 @@ fun SettingsScreen(
                 )
                 SettingSwitchRow(
                     title = "Auto-Speak AI Replies",
-                    subtitle = "Read assistant responses aloud in Male Ghost Voice",
+                    subtitle = "Read assistant responses aloud automatically through speaker",
                     checked = settings.autoSpeakReplies,
-                    onChange = { en -> viewModel.updateSettings { it.copy(autoSpeakReplies = en) } }
+                    onChange = { en -> viewModel.setAutoSpeakReplies(en) }
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                     OutlinedTextField(

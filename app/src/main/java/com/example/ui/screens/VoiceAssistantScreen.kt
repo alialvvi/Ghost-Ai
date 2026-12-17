@@ -23,6 +23,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
@@ -54,6 +55,7 @@ fun VoiceAssistantScreen(
     val isHandsFreePaused by viewModel.isHandsFreePaused.collectAsStateWithLifecycle()
     val streamState by viewModel.chatStreamState.collectAsStateWithLifecycle()
     val rms by viewModel.voiceRms.collectAsStateWithLifecycle()
+    val audioSpectrum by viewModel.audioSpectrum.collectAsStateWithLifecycle()
     val transcript by viewModel.partialTranscript.collectAsStateWithLifecycle()
     val maleVoices by viewModel.availableMaleVoices.collectAsStateWithLifecycle()
     val hasVerifiedMaleVoice by viewModel.hasVerifiedMaleVoice.collectAsStateWithLifecycle()
@@ -62,6 +64,17 @@ fun VoiceAssistantScreen(
     val ttsStatusDetail by viewModel.ttsStatusDetail.collectAsStateWithLifecycle()
     val handsFreeRunning by viewModel.handsFreeServiceRunning.collectAsStateWithLifecycle()
     val voiceError by viewModel.voiceError.collectAsStateWithLifecycle()
+
+    val bgState = remember(voiceLoopState, isSpeaking, isListening, isHandsFreePaused, streamState, voiceError) {
+        resolveGhostBackgroundState(
+            voiceLoopState = voiceLoopState,
+            isSpeaking = isSpeaking,
+            isListening = isListening,
+            isHandsFreePaused = isHandsFreePaused,
+            streamState = streamState,
+            voiceError = voiceError
+        )
+    }
 
     var wakeWordDraft by remember(settings.wakeWord) { mutableStateOf(settings.wakeWord) }
     var assistantNameDraft by remember(settings.customAssistantName) { mutableStateOf(settings.customAssistantName.ifBlank { "GHOST AI" }) }
@@ -124,12 +137,26 @@ fun VoiceAssistantScreen(
         )
     }
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(GhostPureBlack)
-            .navigationBarsPadding()
     ) {
+        GhostBackgroundVisualizer(
+            state = bgState,
+            audioLevel = rms,
+            audioSpectrum = audioSpectrum,
+            readabilityScrimAlpha = 0.24f,
+            centerVerticalBias = 0.34f,
+            visualizerTestTag = "voice_background_visualizer"
+        )
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Transparent)
+                .navigationBarsPadding()
+        ) {
         GhostTopBar(
             title = "Ghost Voice",
             subtitle = "Hands-Free Loop & Natural Male Voice",
@@ -150,11 +177,15 @@ fun VoiceAssistantScreen(
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            GhostCard(accentBorder = true) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(GhostPureBlack.copy(alpha = 0.48f))
+                    .border(1.dp, GhostCrimson.copy(alpha = 0.65f), RoundedCornerShape(20.dp))
+                    .padding(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
                     StatusBadge(
                         label = stateChipLabel,
                         active = voiceLoopState != VoiceLoopState.ERROR && voiceLoopState != VoiceLoopState.PAUSED && isOnline,
@@ -323,10 +354,18 @@ fun VoiceAssistantScreen(
                             icon = Icons.Outlined.StopCircle,
                             enabled = isHandsFreeActive || isSpeaking || isListening,
                             modifier = Modifier.weight(1f).testTag("voice_stop_button"),
-                            onClick = { viewModel.stopHandsFreeListening() }
+                            onClick = { viewModel.stopVoicePlaybackAndListening() }
                         )
                     }
-                }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    GhostOutlinedButton(
+                        text = if (settings.autoSpeakReplies) "Speaker Replies: ON" else "Speaker Replies: OFF",
+                        icon = if (settings.autoSpeakReplies) Icons.Outlined.VolumeUp else Icons.Outlined.VolumeOff,
+                        modifier = Modifier.fillMaxWidth().testTag("voice_speaker_toggle"),
+                        onClick = { viewModel.toggleAutoSpeakReplies() }
+                    )
             }
 
             // Natural Male Voice Selection & Honest TTS Disclosure
@@ -601,12 +640,13 @@ fun VoiceAssistantScreen(
                     Switch(
                         checked = settings.autoSpeakReplies,
                         onCheckedChange = { enabled ->
-                            viewModel.updateSettings { it.copy(autoSpeakReplies = enabled) }
+                            viewModel.setAutoSpeakReplies(enabled)
                         },
                         colors = SwitchDefaults.colors(checkedThumbColor = GhostWhite, checkedTrackColor = GhostCrimson)
                     )
                 }
             }
+        }
         }
     }
 }

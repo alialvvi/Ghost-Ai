@@ -290,6 +290,7 @@ class PhoneControlEngine(private val context: Context) {
             }
             SettingsPanel.DND_ACCESS -> Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
             SettingsPanel.NOTIFICATION_LISTENER -> Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+            SettingsPanel.MAIN_SETTINGS -> Intent(Settings.ACTION_SETTINGS)
         }
 
         val opened = openIntent(intent)
@@ -389,5 +390,6 @@ enum class SettingsPanel(val displayName: String) {
     OVERLAY("Display Over Other Apps"),
     WRITE_SETTINGS("Modify System Settings"),
     DND_ACCESS("Do Not Disturb Access"),
-    NOTIFICATION_LISTENER("Notification Listener Access")
+    NOTIFICATION_LISTENER("Notification Listener Access"),
+    MAIN_SETTINGS("Android System Settings")
 }

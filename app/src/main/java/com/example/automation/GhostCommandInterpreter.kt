@@ -81,6 +81,10 @@ object GhostCommandInterpreter {
                 CommandIntent.Mute
 
             // Brightness
+            lower.contains("brightness up") || lower.contains("increase brightness") ->
+                CommandIntent.SetBrightness(85)
+            lower.contains("brightness down") || lower.contains("decrease brightness") ->
+                CommandIntent.SetBrightness(35)
             lower.contains("brightness") -> {
                 val pct = Regex("\\d{1,3}").find(lower)?.value?.toIntOrNull() ?: 70
                 CommandIntent.SetBrightness(pct)
@@ -103,7 +107,8 @@ object GhostCommandInterpreter {
                 CommandIntent.SetAutoRotate(true)
             lower.contains("auto rotation off") || lower.contains("auto rotate off") ->
                 CommandIntent.SetAutoRotate(false)
-            lower.contains("vibrate mode") -> CommandIntent.SetRinger(AudioManager.RINGER_MODE_VIBRATE)
+            lower.contains("vibrate mode") || lower == "vibrate" ->
+                CommandIntent.SetRinger(AudioManager.RINGER_MODE_VIBRATE)
             lower.contains("silent mode") -> CommandIntent.SetRinger(AudioManager.RINGER_MODE_SILENT)
             lower.contains("normal ringer") -> CommandIntent.SetRinger(AudioManager.RINGER_MODE_NORMAL)
             lower.contains("wake screen") -> CommandIntent.WakeScreen
@@ -132,21 +137,31 @@ object GhostCommandInterpreter {
                 CommandIntent.OpenNotifications
             lower.contains("quick settings") -> CommandIntent.OpenQuickSettings
             lower.contains("battery settings") -> CommandIntent.OpenSettings(SettingsPanel.BATTERY)
-            lower.contains("wifi settings") || lower.contains("wi-fi settings") ->
+            lower.contains("wifi settings") || lower.contains("wi-fi settings") ||
+                lower == "wifi on" || lower == "wifi off" ||
+                lower == "wi-fi on" || lower == "wi-fi off" ||
+                lower.contains("turn on wifi") || lower.contains("turn off wifi") ->
                 CommandIntent.OpenSettings(SettingsPanel.WIFI)
-            lower.contains("bluetooth settings") -> CommandIntent.OpenSettings(SettingsPanel.BLUETOOTH)
+            lower.contains("bluetooth settings") ||
+                lower == "bluetooth on" || lower == "bluetooth off" ||
+                lower.contains("turn on bluetooth") || lower.contains("turn off bluetooth") ->
+                CommandIntent.OpenSettings(SettingsPanel.BLUETOOTH)
             lower.contains("hotspot settings") -> CommandIntent.OpenSettings(SettingsPanel.HOTSPOT)
             lower.contains("airplane mode") -> CommandIntent.OpenSettings(SettingsPanel.AIRPLANE_MODE)
             lower.contains("mobile network") -> CommandIntent.OpenSettings(SettingsPanel.MOBILE_NETWORK)
             lower.contains("security settings") -> CommandIntent.OpenSettings(SettingsPanel.SECURITY)
             lower.contains("app lock") -> CommandIntent.OpenSettings(SettingsPanel.APP_LOCK_OR_DETAILS)
             lower.contains("autostart") -> CommandIntent.OpenSettings(SettingsPanel.AUTOSTART_BATTERY)
+            lower == "open settings" || lower == "settings" || lower == "system settings" ->
+                CommandIntent.OpenSettings(SettingsPanel.MAIN_SETTINGS)
 
             // Camera & Dialer
             lower == "open camera" || lower == "launch camera" || lower == "camera kholo" ->
                 CommandIntent.OpenCamera
+            lower == "dial" || lower == "dialer" || lower == "open dialer" || lower == "open phone dialer" ->
+                CommandIntent.OpenDialer(null)
             lower.startsWith("dial ") ->
-                CommandIntent.OpenDialer(text.drop(5).trim())
+                CommandIntent.OpenDialer(text.drop(5).trim().ifBlank { null })
 
             // Memory commands
             lower.startsWith("remember this") || lower.startsWith("remember that") || lower.startsWith("yaad rakho") -> {
