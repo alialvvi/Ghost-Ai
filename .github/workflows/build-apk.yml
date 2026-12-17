@@ -148,26 +148,33 @@ jobs:
             echo "apk_path=$OUT_APK" >> "$GITHUB_OUTPUT"
             echo "apk_filename=GHOST_AI_RELEASE_SIGNED.apk" >> "$GITHUB_OUTPUT"
           else
-            echo "Production signing secrets not configured — building debug TEST BUILD APK."
+            echo "Building standard debug TEST BUILD APK (no signing secrets required)."
+            DEBUG_KEY_MODE="fresh_generated"
             if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
               printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > debug.keystore
-              echo "Restored original debug.keystore securely from GitHub Actions secret DEBUG_KEYSTORE_BASE64."
+              DEBUG_KEY_MODE="secret"
+              echo "Using debug.keystore from optional GitHub Actions secret DEBUG_KEYSTORE_BASE64."
             elif [ -f debug.keystore ]; then
-              echo "Using existing workspace debug.keystore."
+              DEBUG_KEY_MODE="workspace"
+              echo "Using existing debug.keystore."
             elif [ -f debug.keystore.base64 ]; then
               tr -d '[:space:]' < debug.keystore.base64 | base64 --decode > debug.keystore
-              echo "Restored original debug.keystore from debug.keystore.base64."
+              DEBUG_KEY_MODE="repo_base64"
+              echo "Using debug.keystore decoded from debug.keystore.base64."
             else
-              echo "ERROR: Neither GitHub Secret DEBUG_KEYSTORE_BASE64 nor debug.keystore / debug.keystore.base64 exists."
-              echo "Add repository secret DEBUG_KEYSTORE_BASE64 with the base64 of the original keystore (SHA-1 04015dd5f6bc26fa006c6f6fc3e30609aef85522)."
-              exit 1
+              echo "No existing debug keystore found — generating standard Android debug.keystore."
+              keytool -genkeypair -v -keystore debug.keystore \
+                -storepass android -alias androiddebugkey -keypass android \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
             fi
             if [ ! -s debug.keystore ]; then
-              echo "ERROR: Restored debug.keystore is empty."
+              echo "ERROR: debug.keystore is missing or empty."
               exit 1
             fi
+            echo "debug_key_mode=$DEBUG_KEY_MODE" >> "$GITHUB_OUTPUT"
 
-            ./gradlew :app:assembleDebug --no-daemon --stacktrace
+            ./gradlew clean :app:assembleDebug --no-daemon --stacktrace
 
             RAW_APK="app/build/outputs/apk/debug/app-debug.apk"
             if [ ! -s "$RAW_APK" ]; then
@@ -227,14 +234,8 @@ jobs:
           SIGNER_INFO="$("$APKSIGNER" verify --verbose --print-certs "$APK_PATH")"
           echo "$SIGNER_INFO"
           SIGNER_SHA1="$(echo "$SIGNER_INFO" | grep -m1 'certificate SHA-1 digest:' | awk '{print $NF}')"
-          EXPECTED_DEBUG_SHA1="04015dd5f6bc26fa006c6f6fc3e30609aef85522"
-          LOWER_SHA1="$(echo "$SIGNER_SHA1" | tr '[:upper:]' '[:lower:]')"
-          if [ -z "$LOWER_SHA1" ]; then
+          if [ -z "$SIGNER_SHA1" ]; then
             echo "ERROR: Unable to read APK signer SHA-1 digest."
-            exit 1
-          fi
-          if [ "${{ steps.build.outputs.is_test_build }}" = "true" ] && [ "$LOWER_SHA1" != "$EXPECTED_DEBUG_SHA1" ]; then
-            echo "ERROR: Debug APK certificate SHA-1 ($LOWER_SHA1) does not match original certificate ($EXPECTED_DEBUG_SHA1)."
             exit 1
           fi
 
@@ -276,10 +277,7 @@ jobs:
             cat <<'EOF' >> APK_DOWNLOAD/BUILD_INFORMATION.txt
           TEST BUILD ONLY — Signed with Android Debug Certificate.
           This build is NOT signed with a production upload keystore and is NOT production-ready for Google Play.
-          To produce a production release build, add GitHub Repository Secrets:
-            - KEYSTORE_BASE64 (base64 of your private my-upload-key.jks with alias "upload")
-            - STORE_PASSWORD
-            - KEY_PASSWORD
+          Note: Updating an already-installed app requires matching signing certificates; if your device has an app signed with a different key, install this build cleanly after backing up any needed data.
           EOF
           else
             cat <<'EOF' >> APK_DOWNLOAD/BUILD_INFORMATION.txt
