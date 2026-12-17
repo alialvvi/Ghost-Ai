@@ -204,11 +204,16 @@ fun SettingsScreen(
                         Spacer(modifier = Modifier.width(10.dp))
                         Column {
                             Text("AI & API", style = MaterialTheme.typography.titleMedium, color = GhostWhite)
+                            val activeModelLabel = if (apiConfig.engineMode == AiEngineMode.PERSONAL_API_KEY) {
+                                apiConfig.personalModelId.ifBlank { "Auto-verify via API" }
+                            } else {
+                                settings.aiModel
+                            }
                             Text(
                                 text = if (apiConfig.engineMode == AiEngineMode.PERSONAL_API_KEY && apiConfig.hasSavedKey) {
-                                    "Personal Key (${apiConfig.maskedKey}) • ${apiConfig.personalModelId}"
+                                    "Personal Key (${apiConfig.maskedKey}) • $activeModelLabel"
                                 } else {
-                                    apiConfig.engineMode.label
+                                    "${apiConfig.engineMode.label} • $activeModelLabel"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = GhostSilver
@@ -233,21 +238,53 @@ fun SettingsScreen(
                 )
             }
 
+            val verifiedPersonalModels by viewModel.verifiedPersonalModels.collectAsStateWithLifecycle()
             GhostCard {
-                Text("AI Model & Language", style = MaterialTheme.typography.titleMedium, color = GhostWhite)
+                Text(
+                    if (apiConfig.engineMode == AiEngineMode.PERSONAL_API_KEY) "Personal API Model & Language"
+                    else "Firebase AI Model & Language",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = GhostWhite
+                )
                 Spacer(modifier = Modifier.height(8.dp))
-                SUPPORTED_GHOST_MODELS.forEach { spec ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        RadioButton(
-                            selected = settings.aiModel == spec.id,
-                            onClick = { viewModel.updateSettings { it.copy(aiModel = spec.id) } }
+                if (apiConfig.engineMode == AiEngineMode.PERSONAL_API_KEY) {
+                    if (verifiedPersonalModels.isEmpty()) {
+                        Text(
+                            text = "Open Settings > AI & API and tap Refresh Supported Models to load verified Gemini text-generation models.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = GhostWarning
                         )
-                        Column {
-                            Text(spec.label, style = MaterialTheme.typography.bodyLarge, color = GhostWhite)
-                            Text(spec.description, style = MaterialTheme.typography.labelSmall, color = GhostSilver)
+                    } else {
+                        verifiedPersonalModels.forEach { spec ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(
+                                    selected = apiConfig.personalModelId == spec.id,
+                                    onClick = { viewModel.setPersonalGeminiModel(spec.id) }
+                                )
+                                Column {
+                                    Text(spec.id, style = MaterialTheme.typography.bodyLarge, color = GhostWhite)
+                                    Text(spec.description, style = MaterialTheme.typography.labelSmall, color = GhostSilver)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    SUPPORTED_GHOST_MODELS.forEach { spec ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = settings.aiModel == spec.id,
+                                onClick = { viewModel.updateSettings { it.copy(aiModel = spec.id) } }
+                            )
+                            Column {
+                                Text(spec.label, style = MaterialTheme.typography.bodyLarge, color = GhostWhite)
+                                Text(spec.description, style = MaterialTheme.typography.labelSmall, color = GhostSilver)
+                            }
                         }
                     }
                 }
@@ -688,7 +725,11 @@ fun DiagnosticsScreen(
                 }
                 DiagRow(
                     "Active AI Model",
-                    if (apiConfig.engineMode == AiEngineMode.PERSONAL_API_KEY) apiConfig.personalModelId else settings.aiModel,
+                    if (apiConfig.engineMode == AiEngineMode.PERSONAL_API_KEY) {
+                        apiConfig.personalModelId.ifBlank { "Not verified yet" }
+                    } else {
+                        settings.aiModel
+                    },
                     true
                 )
                 DiagRow("Build / App Check Mode", if (com.example.BuildConfig.DEBUG) "DEBUG PROVIDER" else "RECAPTCHA ENTERPRISE", true)

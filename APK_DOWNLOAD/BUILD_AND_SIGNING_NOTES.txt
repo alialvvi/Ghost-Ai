@@ -4,11 +4,13 @@ GHOST AI — Build, Signing & Installation Guide
 1. Verified APK Metadata (GHOST_AI_TEST_BUILD.apk)
 --------------------------------------------------
 - Package / applicationId: com.ghostai.assistant
-- Version: 1.0 (versionCode 1)
-- Minimum Android SDK: 26 (Android 8.0+)
+- Version: 1.1 (versionCode 2 — incremented above 1.0 / versionCode 1 for in-place updates)
+- Minimum Android SDK: 26 (Android 8.0+, compatible with Android 10 / API 29)
 - Target SDK: 36
-- Signature Status: TEST BUILD (debug-signed with Android Debug Certificate, SHA-1: 04015dd5f6bc26fa006c6f6fc3e30609aef85522, APK Signature Scheme v2 verified).
-- Release Build Verification: :app:assembleRelease compiled Kotlin, DEX, ProGuard/R8, and passed lintVitalRelease; :app:packageRelease requires your private upload keystore (`my-upload-key.jks` + KEYSTORE_PATH / STORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD).
+- Android testOnly Flag: Not set (allows standard PackageInstaller update prompts)
+- Signature Status: TEST BUILD (debug-signed with deterministic `debug.keystore` / `debug.keystore.base64`, SHA-1: 04015dd5f6bc26fa006c6f6fc3e30609aef85522, SHA-256: f3bf07a377561df002bce186fc287f17d0863706b378e91af2b31cb4640289c0, APK Signature Scheme v2 verified).
+- In-Place Update Compatibility: Updates cleanly without uninstalling or clearing user data whenever the installed APK was signed with this same `debug.keystore` (`04015dd5...`). If an older installed build came from a different ephemeral keystore or private release keystore, configure that matching keystore (`KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD`) in GitHub Secrets.
+- Release Build Verification: `:app:assembleRelease` requires your private upload keystore (`my-upload-key.jks` + `KEYSTORE_PATH` / `STORE_PASSWORD` / `KEY_PASSWORD`).
 
 2. Supported Ways to Install on Your Android Phone
 --------------------------------------------------

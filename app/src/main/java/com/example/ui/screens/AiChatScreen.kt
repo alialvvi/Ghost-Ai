@@ -28,6 +28,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ai.AiEngineMode
 import com.example.ai.SUPPORTED_GHOST_MODELS
 import com.example.data.local.ChatMessageEntity
 import com.example.data.preferences.LanguageMode
@@ -47,6 +48,8 @@ fun AiChatScreen(
     val messages by viewModel.activeMessages.collectAsStateWithLifecycle()
     val streamState by viewModel.chatStreamState.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val apiConfig by viewModel.geminiApiConfig.collectAsStateWithLifecycle()
+    val verifiedPersonalModels by viewModel.verifiedPersonalModels.collectAsStateWithLifecycle()
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
     val isListening by viewModel.isListening.collectAsStateWithLifecycle()
     val isSpeaking by viewModel.isSpeaking.collectAsStateWithLifecycle()
@@ -105,9 +108,19 @@ fun AiChatScreen(
                 .background(Color.Transparent)
                 .navigationBarsPadding()
         ) {
+        val activeProviderTag = if (apiConfig.engineMode == AiEngineMode.PERSONAL_API_KEY) {
+            "API Key"
+        } else {
+            "Firebase"
+        }
+        val activeModelDisplay = if (apiConfig.engineMode == AiEngineMode.PERSONAL_API_KEY) {
+            apiConfig.personalModelId.ifBlank { "Auto-verify" }
+        } else {
+            settings.aiModel
+        }
         GhostTopBar(
             title = "AI Brain",
-            subtitle = "${settings.aiModel} • ${settings.languageMode.label}",
+            subtitle = "$activeModelDisplay ($activeProviderTag) • ${settings.languageMode.label}",
             onBack = onBack,
             actions = {
                 StatusBadge(
@@ -126,19 +139,51 @@ fun AiChatScreen(
                         onDismissRequest = { showModelMenu = false },
                         containerColor = GhostCharcoalElevated
                     ) {
-                        SUPPORTED_GHOST_MODELS.forEach { spec ->
-                            DropdownMenuItem(
-                                text = {
-                                    Column {
-                                        Text(spec.label, color = GhostWhite)
-                                        Text(spec.description, style = MaterialTheme.typography.labelSmall, color = GhostSilver)
+                        if (apiConfig.engineMode == AiEngineMode.PERSONAL_API_KEY) {
+                            if (verifiedPersonalModels.isEmpty()) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text("Refresh Supported Models", color = GhostCrimsonBright)
+                                            Text("Query official /v1beta/models", style = MaterialTheme.typography.labelSmall, color = GhostSilver)
+                                        }
+                                    },
+                                    onClick = {
+                                        viewModel.refreshGeminiModels()
+                                        showModelMenu = false
                                     }
-                                },
-                                onClick = {
-                                    viewModel.updateSettings { it.copy(aiModel = spec.id) }
-                                    showModelMenu = false
+                                )
+                            } else {
+                                verifiedPersonalModels.forEach { spec ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text(spec.id, color = GhostWhite)
+                                                Text(spec.description, style = MaterialTheme.typography.labelSmall, color = GhostSilver)
+                                            }
+                                        },
+                                        onClick = {
+                                            viewModel.setPersonalGeminiModel(spec.id)
+                                            showModelMenu = false
+                                        }
+                                    )
                                 }
-                            )
+                            }
+                        } else {
+                            SUPPORTED_GHOST_MODELS.forEach { spec ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(spec.label, color = GhostWhite)
+                                            Text(spec.description, style = MaterialTheme.typography.labelSmall, color = GhostSilver)
+                                        }
+                                    },
+                                    onClick = {
+                                        viewModel.updateSettings { it.copy(aiModel = spec.id) }
+                                        showModelMenu = false
+                                    }
+                                )
+                            }
                         }
                     }
                 }

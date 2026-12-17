@@ -151,11 +151,11 @@ jobs:
             if [ ! -f debug.keystore ]; then
               if [ -f debug.keystore.base64 ]; then
                 base64 --decode debug.keystore.base64 > debug.keystore
+                echo "Restored deterministic debug.keystore from debug.keystore.base64."
               else
-                keytool -genkeypair -v -keystore debug.keystore \
-                  -storepass android -alias androiddebugkey -keypass android \
-                  -keyalg RSA -keysize 2048 -validity 10000 \
-                  -dname "CN=Android Debug,O=Android,C=US"
+                echo "ERROR: Neither debug.keystore nor debug.keystore.base64 exists."
+                echo "Refusing to generate a random keystore because that would break in-place app updates."
+                exit 1
               fi
             fi
 
@@ -207,9 +207,18 @@ jobs:
             echo "ERROR: Expected minSdkVersion '26', got '$MIN_SDK'"
             exit 1
           fi
+          if [ -z "$VER_CODE" ] || [ "$VER_CODE" -lt 2 ]; then
+            echo "ERROR: Expected versionCode >= 2 for in-place upgrade compatibility, got '$VER_CODE'"
+            exit 1
+          fi
+          if "$AAPT2" dump xmltree "$APK_PATH" --file AndroidManifest.xml | grep -q 'testOnly.*=true'; then
+            echo "ERROR: APK has android:testOnly=true which blocks direct user installation on Android 10+."
+            exit 1
+          fi
 
           SIGNER_INFO="$("$APKSIGNER" verify --verbose --print-certs "$APK_PATH")"
           echo "$SIGNER_INFO"
+          SIGNER_SHA1="$(echo "$SIGNER_INFO" | sed -n 's/.*Signer.*certificate SHA-1 digest: \([0-9a-fA-F]*\).*/\1/p' | head -n 1)"
 
           APK_SHA256="$(sha256sum "$APK_PATH" | awk '{print $1}')"
           APK_BYTES="$(wc -c < "$APK_PATH" | tr -d ' ')"
@@ -219,6 +228,7 @@ jobs:
           echo "version_name=$VER_NAME" >> "$GITHUB_OUTPUT"
           echo "version_code=$VER_CODE" >> "$GITHUB_OUTPUT"
           echo "min_sdk=$MIN_SDK" >> "$GITHUB_OUTPUT"
+          echo "signer_sha1=$SIGNER_SHA1" >> "$GITHUB_OUTPUT"
           echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
           echo "apk_bytes=$APK_BYTES" >> "$GITHUB_OUTPUT"
           echo "build_date=$BUILD_DATE_UTC" >> "$GITHUB_OUTPUT"
@@ -231,6 +241,7 @@ jobs:
           Package Name   : $PKG_NAME
           Version        : $VER_NAME (versionCode $VER_CODE)
           Minimum SDK    : API $MIN_SDK (Android 8.0+)
+          Signer SHA-1   : $SIGNER_SHA1
           Java / Gradle  : Java 17 / Gradle Wrapper
           Build Date     : $BUILD_DATE_UTC
           Git Commit     : ${GITHUB_SHA}

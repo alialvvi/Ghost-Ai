@@ -124,6 +124,7 @@ class GhostViewModel(
     val macroEngine = MacroEngine(phoneControl, comms, voiceEngine, database)
     private val nameThrottler = NaturalNameThrottler()
     private var activeChatJob: Job? = null
+    private var chatTurnGeneration: Long = 0L
     private var lastSubmittedPrompt: String = ""
     private var lastSubmittedAtMs: Long = 0L
 
@@ -349,6 +350,15 @@ class GhostViewModel(
         }
     }
 
+    fun activeModelId(): String {
+        val apiCfg = geminiApiConfig.value
+        return if (apiCfg.engineMode == AiEngineMode.PERSONAL_API_KEY) {
+            apiCfg.personalModelId.ifBlank { "Auto-verify via API" }
+        } else {
+            settings.value.aiModel
+        }
+    }
+
     fun testGeminiApiConnection(candidateKeyOrNull: String? = null) {
         if (_geminiDiagBusy.value) return
         viewModelScope.launch {
@@ -371,7 +381,7 @@ class GhostViewModel(
                 throw e
             } catch (e: Exception) {
                 val friendly = GhostAiRepository.formatFriendlyError(e)
-                _geminiDiagState.value = GeminiDiagnosticResult(false, settings.value.aiModel, 0L, friendly)
+                _geminiDiagState.value = GeminiDiagnosticResult(false, activeModelId(), 0L, friendly)
             } finally {
                 _geminiDiagBusy.value = false
             }
@@ -644,7 +654,7 @@ class GhostViewModel(
             val defaultSession = ChatSessionEntity(
                 id = "default_session",
                 title = "Primary Command Session",
-                modelName = settings.value.aiModel
+                modelName = activeModelId()
             )
             database.chatDao().upsertSession(defaultSession)
         } else {
@@ -656,7 +666,7 @@ class GhostViewModel(
         viewModelScope.launch {
             val session = ChatSessionEntity(
                 title = title,
-                modelName = settings.value.aiModel
+                modelName = activeModelId()
             )
             database.chatDao().upsertSession(session)
             _activeSessionId.value = session.id
@@ -693,6 +703,7 @@ class GhostViewModel(
         lastSubmittedPrompt = text
         lastSubmittedAtMs = now
 
+        val turnGen = ++chatTurnGeneration
         activeChatJob?.cancel()
         activeChatJob = viewModelScope.launch {
             val sid = _activeSessionId.value
@@ -796,10 +807,12 @@ class GhostViewModel(
                     voiceEngine.notifyHandsFreeCycleCompleteWithoutSpeech()
                 }
             } catch (e: CancellationException) {
-                if (_chatStreamState.value is AiStreamState.Loading || _chatStreamState.value is AiStreamState.Streaming) {
-                    _chatStreamState.value = AiStreamState.Idle
+                if (turnGen == chatTurnGeneration) {
+                    if (_chatStreamState.value is AiStreamState.Loading || _chatStreamState.value is AiStreamState.Streaming) {
+                        _chatStreamState.value = AiStreamState.Idle
+                    }
+                    voiceEngine.notifyHandsFreeCycleCompleteWithoutSpeech()
                 }
-                voiceEngine.notifyHandsFreeCycleCompleteWithoutSpeech()
                 throw e
             } catch (e: Exception) {
                 val msg = GhostAiRepository.formatFriendlyError(e)
@@ -815,7 +828,9 @@ class GhostViewModel(
                 )
                 voiceEngine.notifyHandsFreeCycleCompleteWithoutSpeech()
             } finally {
-                if (_chatStreamState.value is AiStreamState.Loading || _chatStreamState.value is AiStreamState.Streaming) {
+                if (turnGen == chatTurnGeneration &&
+                    (_chatStreamState.value is AiStreamState.Loading || _chatStreamState.value is AiStreamState.Streaming)
+                ) {
                     _chatStreamState.value = AiStreamState.Idle
                 }
             }
@@ -826,7 +841,7 @@ class GhostViewModel(
         val current = chatSessions.value.firstOrNull { it.id == sessionId } ?: return
         val updated = current.copy(
             lastMessagePreview = preview.take(120),
-            modelName = settings.value.aiModel,
+            modelName = activeModelId(),
             updatedAt = System.currentTimeMillis()
         )
         database.chatDao().upsertSession(updated)
@@ -1165,6 +1180,11 @@ class GhostViewModel(
     fun interruptVoiceSpeaking() = voiceEngine.interruptSpeaking()
 
     fun stopVoicePlaybackAndListening() {
+        chatTurnGeneration++
+        activeChatJob?.cancel()
+        if (_chatStreamState.value is AiStreamState.Loading || _chatStreamState.value is AiStreamState.Streaming) {
+            _chatStreamState.value = AiStreamState.Idle
+        }
         voiceEngine.interruptSpeaking()
         stopHandsFreeListening()
         _statusBanner.value = "Voice playback and listening stopped."

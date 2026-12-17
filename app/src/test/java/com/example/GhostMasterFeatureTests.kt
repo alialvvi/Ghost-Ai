@@ -14,6 +14,9 @@ import com.example.automation.CommandIntent
 import com.example.automation.GhostCommandInterpreter
 import com.example.automation.PhoneControlEngine
 import com.example.automation.SettingsPanel
+import com.example.data.local.ChatMessageEntity
+import com.example.data.local.ChatSessionEntity
+import com.example.data.local.GhostDatabase
 import com.example.data.preferences.GhostCustomNameVault
 import com.example.data.preferences.GhostPreferencesRepository
 import com.example.data.preferences.LanguageMode
@@ -774,5 +777,248 @@ class GhostMasterFeatureTests {
             GhostBackgroundState.LISTENING,
             resolveGhostBackgroundState(VoiceLoopState.LISTENING, isSpeaking = false, isListening = true, isHandsFreePaused = false, streamState = AiStreamState.Idle, voiceError = null)
         )
+    }
+
+    @Test
+    fun geminiRest_25FlashLite404And35FlashLiteVerification_selectsOnlyConfirmedProviderModels() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = GhostAiRepository(context)
+        val fakeKey = "AIzaSyTestExampleKey9876543210wxyz"
+        repo.keyStore.saveApiKey(fakeKey, switchToPersonalMode = true)
+        repo.keyStore.setPersonalModelId("gemini-2.5-flash-lite")
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        var serve35 = false
+        server.createContext("/v1beta/models") { exchange ->
+            val path = exchange.requestURI.path
+            when {
+                exchange.requestMethod == "GET" -> {
+                    val extraModel = if (serve35) {
+                        """
+                        ,{
+                          "name": "models/gemini-3.5-flash-lite",
+                          "displayName": "Gemini 3.5 Flash-Lite",
+                          "supportedGenerationMethods": ["generateContent"]
+                        }
+                        """
+                    } else ""
+                    val payload = """
+                        {
+                          "models": [
+                            {
+                              "name": "models/gemini-2.5-flash-image",
+                              "displayName": "Image Model",
+                              "supportedGenerationMethods": ["generateContent"]
+                            },
+                            {
+                              "name": "models/gemini-live-2.5-flash-preview",
+                              "displayName": "Live Audio Model",
+                              "supportedGenerationMethods": ["generateContent"]
+                            },
+                            {
+                              "name": "models/gemini-2.5-flash-lite",
+                              "displayName": "Gemini 2.5 Flash-Lite",
+                              "supportedGenerationMethods": ["generateContent"]
+                            },
+                            {
+                              "name": "models/gemini-2.5-pro",
+                              "displayName": "Gemini 2.5 Pro",
+                              "supportedGenerationMethods": ["generateContent"]
+                            },
+                            {
+                              "name": "models/gemini-2.5-flash",
+                              "displayName": "Gemini 2.5 Flash",
+                              "supportedGenerationMethods": ["generateContent"]
+                            }
+                            $extraModel
+                          ]
+                        }
+                    """.trimIndent().toByteArray(Charsets.UTF_8)
+                    exchange.responseHeaders.add("Content-Type", "application/json")
+                    exchange.sendResponseHeaders(200, payload.size.toLong())
+                    exchange.responseBody.use { it.write(payload) }
+                }
+                path.endsWith("/gemini-2.5-flash-lite:generateContent") ||
+                    path.endsWith("/gemini-2.5-pro:generateContent") -> {
+                    val err = """{"error":{"code":404,"message":"Selected Gemini model was not found on the endpoint."}}"""
+                        .toByteArray(Charsets.UTF_8)
+                    exchange.sendResponseHeaders(404, err.size.toLong())
+                    exchange.responseBody.use { it.write(err) }
+                }
+                path.endsWith("/gemini-2.5-flash:generateContent") -> {
+                    val ok = """{"candidates":[{"content":{"parts":[{"text":"Verified working response from gemini-2.5-flash."}]}}]}"""
+                        .toByteArray(Charsets.UTF_8)
+                    exchange.responseHeaders.add("Content-Type", "application/json")
+                    exchange.sendResponseHeaders(200, ok.size.toLong())
+                    exchange.responseBody.use { it.write(ok) }
+                }
+                path.endsWith("/gemini-3.5-flash-lite:generateContent") -> {
+                    val ok = """{"candidates":[{"content":{"parts":[{"text":"Confirmed gemini-3.5-flash-lite."}]}}]}"""
+                        .toByteArray(Charsets.UTF_8)
+                    exchange.responseHeaders.add("Content-Type", "application/json")
+                    exchange.sendResponseHeaders(200, ok.size.toLong())
+                    exchange.responseBody.use { it.write(ok) }
+                }
+                else -> exchange.sendResponseHeaders(404, -1)
+            }
+        }
+        server.start()
+        try {
+            repo.restApiBaseUrl = "http://127.0.0.1:${server.address.port}"
+
+            // 1. Without gemini-3.5-flash-lite in /v1beta/models, must NOT guess it; must recover across 404 hops onto gemini-2.5-flash
+            val testWithout35 = repo.testPersonalApiKey(null, "gemini-2.5-flash-lite")
+            assertTrue("Expected multi-candidate failover recovery to succeed: ${testWithout35.detail}", testWithout35.success)
+            assertEquals("gemini-2.5-flash", testWithout35.modelUsed)
+            assertEquals("gemini-2.5-flash", repo.keyStore.getPersonalModelId())
+            val discoveredIds = repo.keyStore.verifiedPersonalModels.value.map { it.id }
+            assertFalse("Non-text image model must be filtered", discoveredIds.contains("gemini-2.5-flash-image"))
+            assertFalse("Live audio model must be filtered", discoveredIds.contains("gemini-live-2.5-flash-preview"))
+            assertFalse("gemini-3.5-flash-lite must NOT appear unless confirmed by provider", discoveredIds.contains("gemini-3.5-flash-lite"))
+
+            // 2. When provider /v1beta/models confirms gemini-3.5-flash-lite, allow selecting and verifying it
+            serve35 = true
+            val refreshed = repo.fetchSupportedPersonalModels(fakeKey)
+            assertTrue(refreshed.any { it.id == "gemini-3.5-flash-lite" })
+            repo.keyStore.setPersonalModelId("gemini-3.5-flash-lite")
+            val testWith35 = repo.testPersonalApiKey(null, "gemini-3.5-flash-lite")
+            assertTrue(testWith35.success)
+            assertEquals("gemini-3.5-flash-lite", testWith35.modelUsed)
+        } finally {
+            server.stop(0)
+            repo.keyStore.removeApiKey()
+        }
+    }
+
+    @Test
+    fun geminiRest_invalidKeyOnModelsEndpoint_surfacesAuthErrorAndNeverFakesSuccess() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = GhostAiRepository(context)
+        val badKey = "AIzaSyInvalidKey9876543210abcdef"
+        repo.keyStore.saveApiKey(badKey, switchToPersonalMode = true)
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/v1beta/models") { exchange ->
+            val err = """{"error":{"code":400,"message":"API_KEY_INVALID: API key not valid."}}"""
+                .toByteArray(Charsets.UTF_8)
+            exchange.sendResponseHeaders(400, err.size.toLong())
+            exchange.responseBody.use { it.write(err) }
+        }
+        server.start()
+        try {
+            repo.restApiBaseUrl = "http://127.0.0.1:${server.address.port}"
+            val res = repo.testPersonalApiKey(badKey, "")
+            assertFalse(res.success)
+            assertEquals(ApiConnectionState.FAILED, repo.keyStore.uiState.value.connectionState)
+            assertTrue("Expected invalid key explanation: ${res.detail}", res.detail.contains("Invalid Gemini API key", ignoreCase = true))
+            assertFalse("Raw key must never leak into error detail", res.detail.contains("InvalidKey9876"))
+        } finally {
+            server.stop(0)
+            repo.keyStore.removeApiKey()
+        }
+    }
+
+    @Test
+    fun continuousTwoTurnConversation_syncsChatHistorySpeaksRepliesAndRespectsVoiceControls() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = GhostDatabase.getInstance(context)
+        val sid = "test_two_turn_session"
+        db.chatDao().deleteMessagesForSession(sid)
+        db.chatDao().upsertSession(ChatSessionEntity(id = sid, title = "Two Turn Test"))
+
+        val repo = GhostAiRepository(context)
+        val fakeKey = "AIzaSyTestExampleKey9876543210wxyz"
+        repo.keyStore.saveApiKey(fakeKey, switchToPersonalMode = true)
+        repo.keyStore.setPersonalModelId("gemini-2.5-flash")
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val callCount = AtomicInteger(0)
+        server.createContext("/v1beta/models/gemini-2.5-flash:generateContent") { exchange ->
+            val n = callCount.incrementAndGet()
+            val bodyStr = exchange.requestBody.bufferedReader().readText()
+            val contents = JSONObject(bodyStr).getJSONArray("contents")
+            val text = if (n == 1) {
+                assertEquals(1, contents.length())
+                "Hello Boss, I am listening."
+            } else {
+                // Second turn carries Turn 1 prompt + reply + Turn 2 prompt in exact order
+                assertEquals(3, contents.length())
+                "2 plus 2 equals 4, Boss."
+            }
+            val resp = """{"candidates":[{"content":{"parts":[{"text":"$text"}]}}]}"""
+                .toByteArray(Charsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, resp.size.toLong())
+            exchange.responseBody.use { it.write(resp) }
+        }
+        server.start()
+
+        val engine = GhostVoiceEngine(context, repo.keyStore).apply {
+            speechAvailabilityOverride = true
+        }
+        try {
+            repo.restApiBaseUrl = "http://127.0.0.1:${server.address.port}"
+            engine.startHandsFreeLoop(
+                languageMode = LanguageMode.ENGLISH,
+                requireWakeWord = false,
+                wakeWord = "Hey Ghost",
+                onCommandRecognized = {}
+            )
+            assertTrue(engine.isHandsFreeActive.value)
+
+            // Turn 1: "Hello"
+            engine.simulateRecognizerResultForTest("Hello")
+            assertEquals(VoiceLoopState.PROCESSING, engine.voiceLoopState.value)
+            val turn1User = ChatMessageEntity(sessionId = sid, role = "user", content = "Hello")
+            db.chatDao().insertMessage(turn1User)
+            val reply1 = repo.streamChatReply(
+                modelName = "gemini-2.5-flash",
+                languageMode = LanguageMode.ENGLISH,
+                memories = emptyList(),
+                history = emptyList(),
+                userPrompt = "Hello"
+            ).toList().last()
+            db.chatDao().insertMessage(ChatMessageEntity(sessionId = sid, role = "model", content = reply1))
+            engine.applyVoiceConfiguration(LanguageMode.ENGLISH, 0.74f, 0.94f, "", "Charon", enableNeuralVoice = false)
+            engine.speak(reply1)
+            assertTrue("Turn 1 reply must activate TTS speaking", engine.isSpeaking.value)
+            assertFalse("Mic must remain off while speaking", engine.isListening.value)
+            engine.interruptSpeaking()
+
+            // Turn 2: consecutive second question with synced history
+            engine.simulateRecognizerResultForTest("What is 2 plus 2?")
+            assertEquals(VoiceLoopState.PROCESSING, engine.voiceLoopState.value)
+            val historyBeforeTurn2 = db.chatDao().getMessagesOnce(sid)
+            assertEquals(2, historyBeforeTurn2.size)
+            db.chatDao().insertMessage(ChatMessageEntity(sessionId = sid, role = "user", content = "What is 2 plus 2?"))
+            val reply2 = repo.streamChatReply(
+                modelName = "gemini-2.5-flash",
+                languageMode = LanguageMode.ENGLISH,
+                memories = emptyList(),
+                history = historyBeforeTurn2,
+                userPrompt = "What is 2 plus 2?"
+            ).toList().last()
+            db.chatDao().insertMessage(ChatMessageEntity(sessionId = sid, role = "model", content = reply2))
+            engine.speak(reply2)
+            assertTrue("Turn 2 reply must activate TTS speaking", engine.isSpeaking.value)
+
+            val allMessages = db.chatDao().getMessagesOnce(sid)
+            assertEquals(4, allMessages.size)
+            assertEquals(listOf("Hello", "Hello Boss, I am listening.", "What is 2 plus 2?", "2 plus 2 equals 4, Boss."), allMessages.map { it.content })
+
+            // Pause -> Resume -> Stop cleanly
+            engine.pauseHandsFree()
+            assertTrue(engine.isHandsFreePaused.value)
+            engine.stopHandsFreeLoop()
+            assertFalse(engine.isHandsFreeActive.value)
+            assertFalse(engine.isSpeaking.value)
+            assertEquals(VoiceLoopState.IDLE, engine.voiceLoopState.value)
+        } finally {
+            server.stop(0)
+            engine.release()
+            repo.keyStore.removeApiKey()
+            db.chatDao().deleteMessagesForSession(sid)
+            db.chatDao().deleteSession(sid)
+        }
     }
 }

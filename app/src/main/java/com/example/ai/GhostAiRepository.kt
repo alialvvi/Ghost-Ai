@@ -188,36 +188,72 @@ class GhostAiRepository(context: Context) {
         return content { text(buildSystemPromptText(languageMode, memories)) }
     }
 
+    private val FIREBASE_ONLY_ALIAS_IDS = setOf(
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-4-argon"
+    )
+
     private fun normalizeFirebaseModelId(requestedModel: String): String {
         val clean = requestedModel.removePrefix("models/").trim()
         return if (SUPPORTED_GHOST_MODELS.any { it.id == clean }) clean else "gemini-4-hydrogen"
     }
 
-    private fun resolvePersonalRestModel(requestedModel: String): String {
-        val verifiedIds = keyStore.verifiedPersonalModels.value.map { it.id }
+    private fun isFirebaseOnlyAliasForRest(modelId: String): Boolean {
+        if (modelId.isBlank()) return false
+        if (modelId !in FIREBASE_ONLY_ALIAS_IDS) return false
+        // Only allow a Firebase-numbered ID (such as gemini-3.5-flash-lite) on REST
+        // if /v1beta/models explicitly confirmed it for the user's API key.
+        val verifiedNow = keyStore.uiState.value.modelsVerifiedFromApi &&
+            keyStore.verifiedPersonalModels.value.any { it.id.equals(modelId, ignoreCase = true) }
+        return !verifiedNow
+    }
+
+    private suspend fun resolveOrDiscoverPersonalModel(
+        apiKey: String,
+        requestedModel: String,
+        onModelRecovered: ((String) -> Unit)? = null
+    ): String {
+        val verifiedList = keyStore.verifiedPersonalModels.value
+        val verifiedFromApi = keyStore.uiState.value.modelsVerifiedFromApi
         val configured = keyStore.getPersonalModelId().removePrefix("models/").trim()
         val reqClean = requestedModel.removePrefix("models/").trim()
 
-        // Prefer the user's saved Personal REST model if verified or non-Firebase alias
-        if (configured.isNotBlank() && !isFirebaseInternalAlias(configured)) {
-            if (verifiedIds.isEmpty() || verifiedIds.contains(configured)) {
+        if (configured.isNotBlank() && !isFirebaseOnlyAliasForRest(configured)) {
+            if (!verifiedFromApi || verifiedList.any { it.id.equals(configured, ignoreCase = true) }) {
                 return configured
             }
         }
-        // Only honor requestedModel on REST if it matches a verified REST model ID
-        if (reqClean.isNotBlank() && !isFirebaseInternalAlias(reqClean) && verifiedIds.contains(reqClean)) {
+        if (reqClean.isNotBlank() && !isFirebaseOnlyAliasForRest(reqClean) &&
+            verifiedFromApi && verifiedList.any { it.id.equals(reqClean, ignoreCase = true) }
+        ) {
+            keyStore.setPersonalModelId(reqClean)
             return reqClean
         }
-        return verifiedIds.firstOrNull { !isFirebaseInternalAlias(it) }
-            ?: configured.takeIf { it.isNotBlank() && !isFirebaseInternalAlias(it) }
-            ?: "gemini-2.5-flash"
-    }
+        if (verifiedFromApi && verifiedList.isNotEmpty()) {
+            val picked = verifiedList.first().id
+            if (picked != configured) {
+                keyStore.setPersonalModelId(picked)
+                onModelRecovered?.invoke(picked)
+            }
+            return picked
+        }
 
-    private fun isFirebaseInternalAlias(modelId: String): Boolean {
-        return modelId == "gemini-4-hydrogen" ||
-            modelId == "gemini-3.8-flash" ||
-            modelId == "gemini-3.5-flash-lite" ||
-            modelId == "gemini-4-argon"
+        // Query official /v1beta/models instead of guessing an unverified model ID
+        val discovered = fetchSupportedPersonalModels(apiKey)
+        if (discovered.isEmpty()) {
+            throw HttpStatusException(
+                404,
+                "Selected Gemini model was not found on the endpoint and no supported text-generation models were returned."
+            )
+        }
+        val picked = discovered.first().id
+        keyStore.setPersonalModelId(picked)
+        if (!picked.equals(configured, ignoreCase = true)) {
+            onModelRecovered?.invoke(picked)
+        }
+        return picked
     }
 
     private fun activePersonalKeyIfEnabled(): String? {
@@ -274,27 +310,49 @@ class GhostAiRepository(context: Context) {
         if (normalizedPrimary != primaryModelName) {
             onModelRecovered?.invoke(normalizedPrimary)
         }
-        val primary = createGenerativeModel(normalizedPrimary, systemInstruction, responseSchema, maxTokens)
-        val fallbackName = if (normalizedPrimary == "gemini-3.5-flash-lite") "gemini-4-hydrogen" else "gemini-3.5-flash-lite"
-        val fallback = createGenerativeModel(fallbackName, systemInstruction, responseSchema, maxTokens)
-        try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model $normalizedPrimary timed out; falling back to $fallbackName", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            val isMissingModel = isModelNotFoundError(e)
-            if (!isTransientAiFailure(e) && !isMissingModel) throw e
-            if (isMissingModel) {
-                Log.w(TAG, "Primary model $normalizedPrimary not found; switching to $fallbackName", e)
-                onModelRecovered?.invoke(fallbackName)
-            } else {
-                Log.w(TAG, "Primary model $normalizedPrimary hit transient failure; falling back to $fallbackName", e)
+        val orderedCandidates = buildList {
+            add(normalizedPrimary to PRIMARY_TIMEOUT_MS)
+            if (normalizedPrimary != "gemini-3.5-flash-lite") {
+                add("gemini-3.5-flash-lite" to FALLBACK_TIMEOUT_MS)
+            }
+            if (normalizedPrimary != "gemini-4-hydrogen") {
+                add("gemini-4-hydrogen" to FALLBACK_TIMEOUT_MS)
+            }
+            if (normalizedPrimary != "gemini-3.8-flash") {
+                add("gemini-3.8-flash" to 20_000L)
             }
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+
+        var lastError: Exception? = null
+        for ((index, candidatePair) in orderedCandidates.withIndex()) {
+            val (candidateName, timeoutMs) = candidatePair
+            val model = createGenerativeModel(candidateName, systemInstruction, responseSchema, maxTokens)
+            try {
+                val res = withTimeout(timeoutMs) { block(model) }
+                if (index > 0) {
+                    onModelRecovered?.invoke(candidateName)
+                }
+                return res
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                lastError = e
+                Log.w(TAG, "Firebase model $candidateName timed out after ${timeoutMs}ms; trying next fallback", e)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                val isMissingModel = isModelNotFoundError(e)
+                if ((!isTransientAiFailure(e) && !isMissingModel) || index == orderedCandidates.lastIndex) {
+                    throw e
+                }
+                if (isMissingModel) {
+                    Log.w(TAG, "Firebase model $candidateName unavailable on endpoint; trying next fallback", e)
+                } else {
+                    Log.w(TAG, "Firebase model $candidateName hit transient failure; trying next fallback", e)
+                }
+            }
+        }
+        throw (lastError ?: IllegalStateException("Firebase AI Logic request failed across all verified models."))
     }
 
     fun streamChatReply(
@@ -308,7 +366,7 @@ class GhostAiRepository(context: Context) {
         val sysText = buildSystemPromptText(languageMode, memories)
         val personalKey = activePersonalKeyIfEnabled()
         if (personalKey != null) {
-            val restModel = resolvePersonalRestModel(modelName)
+            val restModel = resolveOrDiscoverPersonalModel(personalKey, modelName, onModelRecovered)
             val contents = JSONArray()
             history.takeLast(14).forEach { msg ->
                 if (msg.role == "user" || msg.role == "model") {
@@ -375,7 +433,7 @@ class GhostAiRepository(context: Context) {
     ): Flow<String> = flow {
         val personalKey = activePersonalKeyIfEnabled()
         if (personalKey != null) {
-            val restModel = resolvePersonalRestModel(modelName)
+            val restModel = resolveOrDiscoverPersonalModel(personalKey, modelName, onModelRecovered)
             val contents = JSONArray().put(
                 JSONObject().apply {
                     put("role", "user")
@@ -419,12 +477,13 @@ class GhostAiRepository(context: Context) {
         modelName: String = "gemini-4-hydrogen",
         bitmap: Bitmap,
         prompt: String,
-        systemPrompt: String? = null
+        systemPrompt: String? = null,
+        onModelRecovered: ((String) -> Unit)? = null
     ): Flow<String> = flow {
         val scaled = scaleBitmapIfNeeded(bitmap, maxDim = 1600)
         val personalKey = activePersonalKeyIfEnabled()
         if (personalKey != null) {
-            val restModel = resolvePersonalRestModel(modelName)
+            val restModel = resolveOrDiscoverPersonalModel(personalKey, modelName, onModelRecovered)
             val jpgBytes = withContext(Dispatchers.Default) {
                 ByteArrayOutputStream().use { baos ->
                     scaled.compress(Bitmap.CompressFormat.JPEG, 88, baos)
@@ -448,7 +507,8 @@ class GhostAiRepository(context: Context) {
                 modelId = restModel,
                 contents = contents,
                 systemInstructionText = systemPrompt,
-                responseMimeType = null
+                responseMimeType = null,
+                onModelRecovered = onModelRecovered
             )
             emit(text)
             return@flow
@@ -464,7 +524,7 @@ class GhostAiRepository(context: Context) {
             text(prompt)
         }
         val accumulated = StringBuilder()
-        runWithFallback(modelName, systemInstruction = sys) { model ->
+        runWithFallback(modelName, systemInstruction = sys, onModelRecovered = onModelRecovered) { model ->
             accumulated.clear()
             model.generateContentStream(inputContent).collect { chunk ->
                 val delta = chunk.text
@@ -487,7 +547,7 @@ class GhostAiRepository(context: Context) {
     ): String {
         val personalKey = activePersonalKeyIfEnabled()
         if (personalKey != null) {
-            val restModel = resolvePersonalRestModel(modelName)
+            val restModel = resolveOrDiscoverPersonalModel(personalKey, modelName)
             val schemaHint = when (schema) {
                 studyPackSchema -> """Return ONLY raw valid JSON matching {"topic":string,"summary":string,"flashcards":[{"front":string,"back":string}],"quiz":[{"question":string,"options":[string],"correctIndex":int,"explanation":string}],"studyPlanSteps":[string]}."""
                 else -> """Return ONLY raw valid JSON matching {"campaignName":string,"targetAudience":string,"hooks":[string],"captions":[string],"calendarDays":[{"day":string,"channel":string,"deliverable":string}],"reportSummary":string}."""
@@ -545,9 +605,11 @@ class GhostAiRepository(context: Context) {
 
         return try {
             val reply = StringBuilder()
+            var usedModel = normalizeFirebaseModelId(modelName)
             streamTextPrompt(
-                modelName = modelName,
-                prompt = "Respond with only the words: GHOST ONLINE"
+                modelName = usedModel,
+                prompt = "Respond with only the words: GHOST ONLINE",
+                onModelRecovered = { recovered -> usedModel = recovered }
             ).collect { partial ->
                 reply.clear()
                 reply.append(partial)
@@ -555,7 +617,7 @@ class GhostAiRepository(context: Context) {
             val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
             GeminiDiagnosticResult(
                 success = true,
-                modelUsed = modelName,
+                modelUsed = usedModel,
                 latencyMs = elapsed,
                 detail = reply.toString().trim().take(80).ifBlank { "GHOST ONLINE" }
             )
@@ -565,7 +627,7 @@ class GhostAiRepository(context: Context) {
             val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
             GeminiDiagnosticResult(
                 success = false,
-                modelUsed = modelName,
+                modelUsed = normalizeFirebaseModelId(modelName),
                 latencyMs = elapsed,
                 detail = formatFriendlyError(e)
             )
@@ -601,11 +663,32 @@ class GhostAiRepository(context: Context) {
                         val apiMsg = runCatching {
                             JSONObject(rawBody).optJSONObject("error")?.optString("message")
                         }.getOrNull().orEmpty()
-                        throw IllegalStateException("HTTP ${resp.code}: ${apiMsg.ifBlank { resp.message }}")
+                        throw HttpStatusException(
+                            resp.code,
+                            redactSensitive("HTTP ${resp.code}: ${apiMsg.ifBlank { resp.message }}", apiKey)
+                        )
                     }
                     val root = JSONObject(rawBody)
                     val arr = root.optJSONArray("models") ?: JSONArray()
                     val parsed = mutableListOf<VerifiedGeminiModel>()
+                    val excludedMarkers = listOf(
+                        "embedding",
+                        "imagen",
+                        "veo",
+                        "aqa",
+                        "tts",
+                        "native-audio",
+                        "-audio",
+                        "live",
+                        "dialog",
+                        "transcribe",
+                        "-image",
+                        "image-generation",
+                        "nano-banana",
+                        "deep-research",
+                        "robotics",
+                        "computer-use"
+                    )
                     for (i in 0 until arr.length()) {
                         val obj = arr.optJSONObject(i) ?: continue
                         val rawName = obj.optString("name").removePrefix("models/").trim()
@@ -618,14 +701,7 @@ class GhostAiRepository(context: Context) {
 
                         val lower = rawName.lowercase()
                         if (!lower.startsWith("gemini-") ||
-                            "embedding" in lower ||
-                            "imagen" in lower ||
-                            "veo" in lower ||
-                            "aqa" in lower ||
-                            "tts" in lower ||
-                            "native-audio" in lower ||
-                            "robotics" in lower ||
-                            "computer-use" in lower ||
+                            excludedMarkers.any { it in lower } ||
                             lower.startsWith("gemini-1.") ||
                             lower == "gemini-pro"
                         ) {
@@ -651,14 +727,15 @@ class GhostAiRepository(context: Context) {
     private fun modelPriorityScore(id: String): Int {
         val l = id.lowercase()
         return when {
-            l == "gemini-2.5-flash" -> 0
-            l == "gemini-2.5-flash-lite" -> 1
-            l == "gemini-2.5-pro" -> 2
+            l == "gemini-3.5-flash-lite" -> 0
+            l == "gemini-2.5-flash" -> 1
+            l == "gemini-2.5-flash-lite" -> 2
             l.startsWith("gemini-3") && "flash" in l -> 3
-            l.startsWith("gemini-2.5") -> 4
-            l.startsWith("gemini-3") -> 5
-            l == "gemini-2.0-flash" -> 6
-            l.startsWith("gemini-2.0") -> 7
+            l == "gemini-2.5-pro" -> 4
+            l.startsWith("gemini-2.5") -> 5
+            l.startsWith("gemini-3") -> 6
+            l == "gemini-2.0-flash" -> 7
+            l.startsWith("gemini-2.0") -> 8
             else -> 10
         }
     }
@@ -674,20 +751,37 @@ class GhostAiRepository(context: Context) {
             if (persistOutcome) keyStore.recordConnectionTestResult(false, modelId, 0L, res.detail)
             return res
         }
-        if (!isOnline.value) {
+        val isLocalTestEndpoint = restApiBaseUrl.startsWith("http://127.0.0.1") || restApiBaseUrl.startsWith("http://localhost")
+        if (!isOnline.value && !isLocalTestEndpoint) {
             val res = GeminiDiagnosticResult(false, modelId, 0L, "No active internet connection to reach Gemini API.")
             if (persistOutcome) keyStore.recordConnectionTestResult(false, modelId, 0L, res.detail)
             return res
         }
         return try {
-            // Query official /v1beta/models list first so we never test against a removed/invalid model
-            val verifiedModels = runCatching { fetchSupportedPersonalModels(apiKey) }.getOrElse { emptyList() }
-            var selectedModel = modelId.removePrefix("models/").trim().ifBlank { "gemini-2.5-flash" }
-            if (verifiedModels.isNotEmpty() && verifiedModels.none { it.id.equals(selectedModel, ignoreCase = true) }) {
+            // Query official /v1beta/models list first; surface real auth/network/quota errors instead of masking them
+            val requestedClean = modelId.removePrefix("models/").trim()
+            val verifiedModels = try {
+                fetchSupportedPersonalModels(apiKey)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: HttpStatusException) {
+                if (e.code == 404 && requestedClean.isNotBlank()) emptyList() else throw e
+            }
+
+            if (verifiedModels.isEmpty() && requestedClean.isBlank()) {
+                throw HttpStatusException(
+                    404,
+                    "No supported Gemini text-generation models were returned by /v1beta/models for this key."
+                )
+            }
+
+            var selectedModel = requestedClean
+            if (verifiedModels.isNotEmpty() &&
+                (selectedModel.isBlank() || verifiedModels.none { it.id.equals(selectedModel, ignoreCase = true) })
+            ) {
                 selectedModel = verifiedModels.first().id
-                if (persistOutcome) {
-                    keyStore.setPersonalModelId(selectedModel)
-                }
+            } else if (selectedModel.isBlank()) {
+                selectedModel = verifiedModels.first().id
             }
 
             val contents = JSONArray().put(
@@ -708,6 +802,9 @@ class GhostAiRepository(context: Context) {
                     finalUsedModel = recovered
                 }
             )
+            if (persistOutcome) {
+                keyStore.setPersonalModelId(finalUsedModel)
+            }
             val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
             val detail = "Verified via Gemini REST ($finalUsedModel): ${text.trim().take(48)}"
             if (persistOutcome) keyStore.recordConnectionTestResult(true, finalUsedModel, elapsed, detail)
@@ -732,8 +829,14 @@ class GhostAiRepository(context: Context) {
         onModelRecovered: ((String) -> Unit)? = null
     ): String = withTimeout(REST_OVERALL_TIMEOUT_MS) {
         withContext(Dispatchers.IO) {
-            var activeModel = modelId.removePrefix("models/").trim().ifBlank { "gemini-2.5-flash" }
-            var modelRecoveryAttempted = false
+            val initialModel = modelId.removePrefix("models/").trim()
+            var activeModel = initialModel.ifBlank {
+                resolveOrDiscoverPersonalModel(apiKey, modelId, onModelRecovered)
+            }
+            val attemptedModels = mutableSetOf<String>()
+            var cachedDiscovered: List<VerifiedGeminiModel>? = null
+            var modelFallbackHops = 0
+            val maxModelFallbackHops = 4
             var lastError: Exception? = null
 
             val payload = JSONObject().apply {
@@ -763,23 +866,45 @@ class GhostAiRepository(context: Context) {
                     .build()
 
                 try {
-                    return@withContext executeSingleRestCall(request)
+                    val replyText = executeSingleRestCall(request, apiKey)
+                    if (!activeModel.equals(initialModel, ignoreCase = true) ||
+                        keyStore.getPersonalModelId().isBlank()
+                    ) {
+                        keyStore.setPersonalModelId(activeModel)
+                        onModelRecovered?.invoke(activeModel)
+                    }
+                    return@withContext replyText
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: HttpStatusException) {
                     lastError = e
-                    if (e.code == 404 && !modelRecoveryAttempted) {
-                        modelRecoveryAttempted = true
-                        val discovered = runCatching { fetchSupportedPersonalModels(apiKey) }.getOrElse { emptyList() }
-                        val replacement = discovered.firstOrNull { !it.id.equals(activeModel, ignoreCase = true) }?.id
+                    if (e.code == 404 && modelFallbackHops < maxModelFallbackHops) {
+                        attemptedModels.add(activeModel.lowercase())
+                        if (cachedDiscovered == null) {
+                            cachedDiscovered = try {
+                                fetchSupportedPersonalModels(apiKey)
+                            } catch (listErr: CancellationException) {
+                                throw listErr
+                            } catch (listErr: HttpStatusException) {
+                                // Only ignore 404 when listing models; propagate real auth/quota errors (400/401/403/429)
+                                if (listErr.code == 404) emptyList() else throw listErr
+                            } catch (_: Exception) {
+                                emptyList()
+                            }
+                        }
+                        val replacement = cachedDiscovered
+                            .firstOrNull { it.id.lowercase() !in attemptedModels }
+                            ?.id
                         if (!replacement.isNullOrBlank()) {
-                            Log.w(TAG, "Model $activeModel not found (404); auto-selected verified model $replacement")
+                            modelFallbackHops++
+                            Log.w(TAG, "Model $activeModel not found (404); testing verified model $replacement")
                             activeModel = replacement
-                            keyStore.setPersonalModelId(replacement)
-                            onModelRecovered?.invoke(replacement)
                             continue
                         }
-                        throw e
+                        throw HttpStatusException(
+                            404,
+                            "Selected Gemini model '$activeModel' was not found on the endpoint."
+                        )
                     }
                     val retryable = e.code == 429 || e.code == 500 || e.code == 503 || e.code == 504
                     if (!retryable || attempt >= MAX_REST_ATTEMPTS - 1) {
@@ -808,14 +933,17 @@ class GhostAiRepository(context: Context) {
         }
     }
 
-    private fun executeSingleRestCall(request: Request): String {
+    private fun executeSingleRestCall(request: Request, apiKeyToRedact: String): String {
         activeHttpClient().newCall(request).execute().use { resp ->
             val rawBody = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 val apiMsg = runCatching {
                     JSONObject(rawBody).optJSONObject("error")?.optString("message")
                 }.getOrNull().orEmpty()
-                throw HttpStatusException(resp.code, "HTTP ${resp.code}: ${apiMsg.ifBlank { resp.message }}")
+                throw HttpStatusException(
+                    resp.code,
+                    redactSensitive("HTTP ${resp.code}: ${apiMsg.ifBlank { resp.message }}", apiKeyToRedact)
+                )
             }
             val root = JSONObject(rawBody)
             val candidates = root.optJSONArray("candidates")
@@ -837,6 +965,14 @@ class GhostAiRepository(context: Context) {
             }
             return text
         }
+    }
+
+    private fun redactSensitive(text: String, secret: String): String {
+        var clean = text
+        if (secret.length >= 8) {
+            clean = clean.replace(secret, GeminiKeyStore.maskApiKey(secret))
+        }
+        return clean.replace(Regex("key=[^&\\s]+"), "key=REDACTED")
     }
 
     private class HttpStatusException(val code: Int, message: String) : IllegalStateException(message)
@@ -879,7 +1015,7 @@ class GhostAiRepository(context: Context) {
                 "app check" in lower || "401" in lower || "403" in lower ->
                     "Authorization failed (HTTP 401/403). Verify your App Check token or Gemini API key permissions."
                 isModelNotFoundError(error) ->
-                    "Selected Gemini model was not found on the endpoint. Open Settings > AI & API to verify supported models."
+                    "Selected Gemini model was not found on the active endpoint. Open Settings > AI & API and tap Refresh Supported Models to verify available models."
                 "unknownhost" in lower ||
                     "unable to resolve host" in lower ||
                     "failed to connect" in lower ||

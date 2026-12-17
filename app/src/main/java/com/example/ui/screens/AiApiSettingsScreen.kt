@@ -129,11 +129,25 @@ fun AiApiSettingsScreen(
                     )
                 }
                 Spacer(modifier = Modifier.height(8.dp))
+                val displayedModel = if (apiConfig.engineMode == AiEngineMode.PERSONAL_API_KEY) {
+                    apiConfig.personalModelId.ifBlank { "Not verified yet (tap Refresh Supported Models)" }
+                } else {
+                    settings.aiModel
+                }
                 Text(
-                    text = "Active Backend: ${apiConfig.engineMode.label}",
+                    text = "Active Provider: ${apiConfig.engineMode.label}",
                     style = MaterialTheme.typography.bodyMedium,
                     color = GhostOffWhite,
-                    fontWeight = FontWeight.Medium
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.testTag("active_provider_label")
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "Selected Model: $displayedModel",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = GhostCrimsonBright,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.testTag("active_model_label")
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
@@ -148,7 +162,7 @@ fun AiApiSettingsScreen(
                 if (apiConfig.lastTestedAtMillis > 0L) {
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Last checked: ${fmt.format(Date(apiConfig.lastTestedAtMillis))} • Model: ${apiConfig.lastTestedModel.ifBlank { settings.aiModel }} • Latency: ${apiConfig.lastLatencyMs}ms",
+                        text = "Last checked: ${fmt.format(Date(apiConfig.lastTestedAtMillis))} • Model: ${apiConfig.lastTestedModel.ifBlank { displayedModel }} • Latency: ${apiConfig.lastLatencyMs}ms",
                         style = MaterialTheme.typography.labelSmall,
                         color = GhostSilver
                     )
@@ -348,36 +362,49 @@ fun AiApiSettingsScreen(
                     )
                     if (apiConfig.engineMode == AiEngineMode.PERSONAL_API_KEY) {
                         StatusBadge(
-                            label = if (apiConfig.modelsVerifiedFromApi) "LIVE VERIFIED" else "DEFAULT CATALOG",
+                            label = if (apiConfig.modelsVerifiedFromApi) "LIVE VERIFIED (${verifiedPersonalModels.size})" else "UNVERIFIED",
                             active = apiConfig.modelsVerifiedFromApi,
                             activeColor = GhostSuccess,
                             inactiveColor = GhostWarning
+                        )
+                    } else {
+                        StatusBadge(
+                            label = "APP CHECK CATALOG",
+                            active = true,
+                            activeColor = GhostSuccess
                         )
                     }
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 if (apiConfig.engineMode == AiEngineMode.PERSONAL_API_KEY) {
-                    val modelChoices = verifiedPersonalModels.ifEmpty {
-                        GeminiKeyStore.PERSONAL_GEMINI_MODELS.map { (id, desc) ->
-                            com.example.ai.VerifiedGeminiModel(id = id, displayName = id, description = desc)
-                        }
-                    }
-                    modelChoices.forEach { spec ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { viewModel.setPersonalGeminiModel(spec.id) }
-                                .padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            RadioButton(
-                                selected = apiConfig.personalModelId == spec.id,
-                                onClick = { viewModel.setPersonalGeminiModel(spec.id) },
-                                colors = RadioButtonDefaults.colors(selectedColor = GhostCrimsonBright)
-                            )
-                            Column {
-                                Text(spec.id, style = MaterialTheme.typography.bodyLarge, color = GhostWhite)
-                                Text(spec.description, style = MaterialTheme.typography.labelSmall, color = GhostSilver)
+                    if (verifiedPersonalModels.isEmpty()) {
+                        Text(
+                            text = if (apiConfig.personalModelId.isNotBlank()) {
+                                "Saved selection (${apiConfig.personalModelId}) has not been verified against /v1beta/models yet. Tap Refresh Supported Models or Test Gemini Connection to load supported text-generation models."
+                            } else {
+                                "No verified Gemini REST models loaded yet. Enter or save your API key and tap Refresh Supported Models to query official /v1beta/models."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = GhostWarning
+                        )
+                    } else {
+                        verifiedPersonalModels.forEach { spec ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { viewModel.setPersonalGeminiModel(spec.id) }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(
+                                    selected = apiConfig.personalModelId == spec.id,
+                                    onClick = { viewModel.setPersonalGeminiModel(spec.id) },
+                                    colors = RadioButtonDefaults.colors(selectedColor = GhostCrimsonBright)
+                                )
+                                Column {
+                                    Text(spec.id, style = MaterialTheme.typography.bodyLarge, color = GhostWhite)
+                                    Text(spec.description, style = MaterialTheme.typography.labelSmall, color = GhostSilver)
+                                }
                             }
                         }
                     }
@@ -385,7 +412,7 @@ fun AiApiSettingsScreen(
                     GhostOutlinedButton(
                         text = if (modelsRefreshBusy) "Fetching Official Models..." else "Refresh Supported Models",
                         icon = Icons.Outlined.Sync,
-                        enabled = !modelsRefreshBusy,
+                        enabled = !modelsRefreshBusy && (apiConfig.hasSavedKey || keyDraft.isNotBlank()),
                         modifier = Modifier.fillMaxWidth().testTag("refresh_gemini_models_button"),
                         onClick = {
                             val typed = if (editingKey && keyDraft.isNotBlank()) keyDraft.trim() else null
@@ -393,6 +420,12 @@ fun AiApiSettingsScreen(
                         }
                     )
                 } else {
+                    Text(
+                        text = "Firebase AI Logic uses keyless App Check attestation with Firebase-supported Gemini models.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = GhostSilver
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
                     SUPPORTED_GHOST_MODELS.forEach { spec ->
                         Row(
                             modifier = Modifier
