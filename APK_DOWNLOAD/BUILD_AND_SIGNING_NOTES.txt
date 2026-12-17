@@ -36,3 +36,12 @@ Do NOT use `debug.keystore` for Play Store or production distribution:
 3. Add your release keystore SHA-1 / SHA-256 fingerprints to Firebase Console -> Project Settings -> Android app (`com.ghostai.assistant`), and download an updated `google-services.json`.
 4. Ensure a valid reCAPTCHA Enterprise site key (`recaptcha_site_key`) is configured for Firebase App Check in release builds.
 5. Run `./gradlew :app:assembleRelease`.
+
+5. GitHub Actions Test-Build Keystore Secret (`DEBUG_KEYSTORE_BASE64`)
+----------------------------------------------------------------------
+Because `debug.keystore` is gitignored (and `debug.keystore.base64` may not be synced by external tools), `.github/workflows/build-apk.yml` supports restoring the original debug keystore securely from a GitHub Actions Secret:
+1. Open your GitHub repository (`alialvvi/Ghost-Ai`) -> Settings -> Secrets and variables -> Actions -> New repository secret.
+2. Name: `DEBUG_KEYSTORE_BASE64`
+3. Value: Paste the base64 string from `debug.keystore.base64` in the project root (without exposing it in logs).
+4. Re-run `GHOST AI Android APK Build & Release` on `main`.
+
