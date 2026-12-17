@@ -365,6 +365,47 @@ class PhoneControlEngine(private val context: Context) {
         }
     }
 
+    fun getCurrentFormattedTime(): ActionOutcome {
+        val formatter = java.text.SimpleDateFormat("h:mm a 'on' EEEE, MMMM d", java.util.Locale.getDefault())
+        val formatted = formatter.format(java.util.Date())
+        return ActionOutcome(true, "The current time is $formatted.")
+    }
+
+    fun hasCameraHardware(): Boolean {
+        return try {
+            appContext.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun isWebSearchAvailable(): Boolean {
+        if (!hasInternet()) return false
+        return canResolveActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com")))
+    }
+
+    fun isYouTubeSearchAvailable(): Boolean {
+        if (!hasInternet()) return false
+        val url = Uri.parse("https://www.youtube.com/results?search_query=test")
+        val ytAppIntent = Intent(Intent.ACTION_VIEW, url).setPackage("com.google.android.youtube")
+        return canResolveActivity(ytAppIntent) || canResolveActivity(Intent(Intent.ACTION_VIEW, url))
+    }
+
+    private fun canResolveActivity(intent: Intent): Boolean {
+        return try {
+            val pm = appContext.packageManager
+            val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(intent, 0)
+            }
+            resolved.isNotEmpty()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun openIntent(intent: Intent): Boolean {
         return try {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

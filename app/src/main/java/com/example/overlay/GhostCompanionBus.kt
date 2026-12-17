@@ -20,7 +20,6 @@ enum class CompanionOrbState(val label: String) {
 interface CompanionCommandHandler {
     fun onStartListeningFromCompanion()
     fun onPauseListeningFromCompanion()
-    fun onResumeListeningFromCompanion()
     fun onStopListeningFromCompanion()
     fun onToggleMicMuteFromCompanion()
 }
@@ -172,26 +171,6 @@ object GhostCompanionBus {
         } else {
             val intent = Intent(context, GhostVoiceService::class.java).apply {
                 action = GhostVoiceService.ACTION_PAUSE
-            }
-            startServiceSafely(context, intent)
-        }
-    }
-
-    fun dispatchResumeListening(context: Context) {
-        if (_isMicMuted.value) {
-            updateState(
-                CompanionOrbState.ERROR,
-                status = "Microphone is muted",
-                error = "Unmute microphone in Companion controls before resuming."
-            )
-            return
-        }
-        val handler = activeHandler
-        if (handler != null) {
-            handler.onResumeListeningFromCompanion()
-        } else {
-            val intent = Intent(context, GhostVoiceService::class.java).apply {
-                action = GhostVoiceService.ACTION_RESUME
             }
             startServiceSafely(context, intent)
         }

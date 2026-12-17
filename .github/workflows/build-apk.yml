@@ -120,79 +120,48 @@ jobs:
       - name: Run Automated Unit & Robolectric Tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
 
-      - name: Determine Signing Mode & Build APK
+      - name: Prepare Standard Android Debug Keystore & Build Fresh Debug APK
         id: build
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
           mkdir -p APK_DOWNLOAD
 
-          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "Production signing secrets detected — building signed release APK."
-            printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "${{ runner.temp }}/my-upload-key.jks"
-            export KEYSTORE_PATH="${{ runner.temp }}/my-upload-key.jks"
-            ./gradlew :app:assembleRelease --no-daemon --stacktrace
-
-            RAW_APK="app/build/outputs/apk/release/app-release.apk"
-            if [ ! -s "$RAW_APK" ]; then
-              echo "ERROR: Release APK was not generated at $RAW_APK"
-              exit 1
-            fi
-            OUT_APK="APK_DOWNLOAD/GHOST_AI_RELEASE_SIGNED.apk"
-            cp "$RAW_APK" "$OUT_APK"
-            echo "is_test_build=false" >> "$GITHUB_OUTPUT"
-            echo "build_label=PRODUCTION RELEASE" >> "$GITHUB_OUTPUT"
-            echo "apk_path=$OUT_APK" >> "$GITHUB_OUTPUT"
-            echo "apk_filename=GHOST_AI_RELEASE_SIGNED.apk" >> "$GITHUB_OUTPUT"
+          if [ -f debug.keystore ]; then
+            echo "Using workspace debug.keystore."
+          elif [ -f debug.keystore.base64 ]; then
+            tr -d '[:space:]' < debug.keystore.base64 | base64 --decode > debug.keystore
+            echo "Decoded debug.keystore from debug.keystore.base64."
           else
-            echo "Building standard debug TEST BUILD APK (no signing secrets required)."
-            DEBUG_KEY_MODE="fresh_generated"
-            if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
-              printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > debug.keystore
-              DEBUG_KEY_MODE="secret"
-              echo "Using debug.keystore from optional GitHub Actions secret DEBUG_KEYSTORE_BASE64."
-            elif [ -f debug.keystore ]; then
-              DEBUG_KEY_MODE="workspace"
-              echo "Using existing debug.keystore."
-            elif [ -f debug.keystore.base64 ]; then
-              tr -d '[:space:]' < debug.keystore.base64 | base64 --decode > debug.keystore
-              DEBUG_KEY_MODE="repo_base64"
-              echo "Using debug.keystore decoded from debug.keystore.base64."
-            else
-              echo "No existing debug keystore found — generating standard Android debug.keystore."
-              keytool -genkeypair -v -keystore debug.keystore \
-                -storepass android -alias androiddebugkey -keypass android \
-                -keyalg RSA -keysize 2048 -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
-            fi
-            if [ ! -s debug.keystore ]; then
-              echo "ERROR: debug.keystore is missing or empty."
-              exit 1
-            fi
-            echo "debug_key_mode=$DEBUG_KEY_MODE" >> "$GITHUB_OUTPUT"
-
-            ./gradlew clean :app:assembleDebug --no-daemon --stacktrace
-
-            RAW_APK="app/build/outputs/apk/debug/app-debug.apk"
-            if [ ! -s "$RAW_APK" ]; then
-              echo "ERROR: Debug APK was not generated at $RAW_APK"
-              exit 1
-            fi
-            OUT_APK="APK_DOWNLOAD/GHOST_AI_TEST_BUILD.apk"
-            cp "$RAW_APK" "$OUT_APK"
-            echo "is_test_build=true" >> "$GITHUB_OUTPUT"
-            echo "build_label=TEST BUILD (Debug Signed)" >> "$GITHUB_OUTPUT"
-            echo "apk_path=$OUT_APK" >> "$GITHUB_OUTPUT"
-            echo "apk_filename=GHOST_AI_TEST_BUILD.apk" >> "$GITHUB_OUTPUT"
+            echo "Generating standard Android debug keystore (no secret required)."
+            keytool -genkeypair -noprompt -keystore debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
           fi
+
+          if [ ! -s debug.keystore ]; then
+            echo "ERROR: debug.keystore is missing or empty."
+            exit 1
+          fi
+
+          ./gradlew clean :app:assembleDebug --no-daemon --stacktrace
+
+          RAW_APK="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -s "$RAW_APK" ]; then
+            echo "ERROR: Debug APK was not generated at $RAW_APK"
+            exit 1
+          fi
+
+          OUT_APK="APK_DOWNLOAD/GHOST_AI_TEST_BUILD.apk"
+          cp "$RAW_APK" "$OUT_APK"
+          echo "is_test_build=true" >> "$GITHUB_OUTPUT"
+          echo "build_label=TEST BUILD (Debug Signed)" >> "$GITHUB_OUTPUT"
+          echo "apk_path=$OUT_APK" >> "$GITHUB_OUTPUT"
+          echo "apk_filename=GHOST_AI_TEST_BUILD.apk" >> "$GITHUB_OUTPUT"
 
       - name: Verify APK Physical File, Package Name, MinSDK & Signature
         id: verify
         run: |
-          APK_PATH="${{ steps.build.outputs.apk_path }}"
+          APK_PATH="APK_DOWNLOAD/GHOST_AI_TEST_BUILD.apk"
           if [ ! -f "$APK_PATH" ] || [ ! -s "$APK_PATH" ]; then
             echo "ERROR: Verified APK missing or empty at $APK_PATH"
             exit 1
@@ -223,7 +192,7 @@ jobs:
             exit 1
           fi
           if [ -z "$VER_CODE" ] || [ "$VER_CODE" -lt 2 ]; then
-            echo "ERROR: Expected versionCode >= 2 for in-place upgrade compatibility, got '$VER_CODE'"
+            echo "ERROR: Expected versionCode >= 2, got '$VER_CODE'"
             exit 1
           fi
           if "$AAPT2" dump xmltree "$APK_PATH" --file AndroidManifest.xml | grep -q 'testOnly.*=true'; then
@@ -256,7 +225,7 @@ jobs:
           GHOST AI — Android Build Information
           ====================================
           App Name       : GHOST AI
-          Build Status   : ${{ steps.build.outputs.build_label }}
+          Build Status   : TEST BUILD (Standard Debug Signed)
           Package Name   : $PKG_NAME
           Version        : $VER_NAME (versionCode $VER_CODE)
           Minimum SDK    : API $MIN_SDK (Android 8.0+)
@@ -266,31 +235,21 @@ jobs:
           Git Commit     : ${GITHUB_SHA}
           Git Branch     : ${GITHUB_REF_NAME}
           Workflow Run   : #${GITHUB_RUN_NUMBER}
-          APK File       : ${{ steps.build.outputs.apk_filename }}
+          APK File       : GHOST_AI_TEST_BUILD.apk
           APK Size       : $APK_BYTES bytes
           APK SHA-256    : $APK_SHA256
 
           Signing Notice:
+          TEST BUILD ONLY — Signed with standard Android Debug signing.
+          This build cannot perform an in-place update over an existing APK signed with a different certificate; uninstall any differently-signed prior install first before installing cleanly.
           EOF
-
-          if [ "${{ steps.build.outputs.is_test_build }}" = "true" ]; then
-            cat <<'EOF' >> APK_DOWNLOAD/BUILD_INFORMATION.txt
-          TEST BUILD ONLY — Signed with Android Debug Certificate.
-          This build is NOT signed with a production upload keystore and is NOT production-ready for Google Play.
-          Note: Updating an already-installed app requires matching signing certificates; if your device has an app signed with a different key, install this build cleanly after backing up any needed data.
-          EOF
-          else
-            cat <<'EOF' >> APK_DOWNLOAD/BUILD_INFORMATION.txt
-          Signed with private upload keystore provided via GitHub Actions Secrets.
-          EOF
-          fi
 
       - name: Upload APK & Build Info to GitHub Actions Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: GHOST_AI_ANDROID_APK
           path: |
-            ${{ steps.build.outputs.apk_path }}
+            APK_DOWNLOAD/GHOST_AI_TEST_BUILD.apk
             APK_DOWNLOAD/BUILD_INFORMATION.txt
           if-no-files-found: error
           retention-days: 90

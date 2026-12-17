@@ -8,6 +8,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -89,7 +90,7 @@ fun VoiceAssistantScreen(
     val voiceOrbState = remember(isOnline, voiceLoopState, streamState) {
         when {
             voiceLoopState == VoiceLoopState.LISTENING -> GhostAssistantState.LISTENING
-            voiceLoopState == VoiceLoopState.PROCESSING ||
+            voiceLoopState == VoiceLoopState.THINKING ||
                 streamState is AiStreamState.Loading ||
                 streamState is AiStreamState.Streaming -> GhostAssistantState.THINKING
             voiceLoopState == VoiceLoopState.SPEAKING -> GhostAssistantState.SPEAKING
@@ -102,10 +103,11 @@ fun VoiceAssistantScreen(
         when {
             voiceLoopState == VoiceLoopState.LISTENING -> if (isHandsFreeActive) "HANDS-FREE LISTENING" else "LISTENING"
             voiceLoopState == VoiceLoopState.PAUSED || isHandsFreePaused -> "PAUSED"
-            voiceLoopState == VoiceLoopState.PROCESSING -> "PROCESSING"
+            voiceLoopState == VoiceLoopState.THINKING -> "THINKING"
             voiceLoopState == VoiceLoopState.SPEAKING -> "SPEAKING"
+            voiceLoopState == VoiceLoopState.STOPPED -> "STOPPED"
             voiceLoopState == VoiceLoopState.ERROR -> "VOICE ERROR"
-            else -> if (isHandsFreeActive) "HANDS-FREE READY" else "READY"
+            else -> if (isHandsFreeActive) "HANDS-FREE READY" else "IDLE"
         }
     }
 
@@ -190,7 +192,7 @@ fun VoiceAssistantScreen(
                         label = stateChipLabel,
                         active = voiceLoopState != VoiceLoopState.ERROR && voiceLoopState != VoiceLoopState.PAUSED && isOnline,
                         activeColor = when (voiceLoopState) {
-                            VoiceLoopState.LISTENING, VoiceLoopState.SPEAKING, VoiceLoopState.PROCESSING -> GhostCrimsonBright
+                            VoiceLoopState.LISTENING, VoiceLoopState.SPEAKING, VoiceLoopState.THINKING -> GhostCrimsonBright
                             else -> GhostSuccess
                         },
                         inactiveColor = if (voiceLoopState == VoiceLoopState.PAUSED) GhostWarning else GhostCrimsonBright
@@ -206,9 +208,8 @@ fun VoiceAssistantScreen(
                             val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
                             when {
                                 !hasMic -> showMicExplanation = true
-                                isHandsFreePaused -> viewModel.resumeHandsFreeListening()
-                                isHandsFreeActive -> viewModel.pauseHandsFreeListening()
-                                else -> viewModel.startHandsFreeListening()
+                                isHandsFreePaused || !isHandsFreeActive -> viewModel.startHandsFreeListening()
+                                else -> viewModel.pauseHandsFreeListening()
                             }
                         }
                     )
@@ -226,7 +227,7 @@ fun VoiceAssistantScreen(
                         val level = when {
                             isListening -> rms.coerceAtLeast(0.24f)
                             isSpeaking -> rms.coerceAtLeast(0.55f)
-                            voiceLoopState == VoiceLoopState.PROCESSING -> 0.35f
+                            voiceLoopState == VoiceLoopState.THINKING -> 0.35f
                             isHandsFreePaused -> 0.06f
                             else -> 0.12f
                         }
@@ -272,7 +273,7 @@ fun VoiceAssistantScreen(
                         Spacer(modifier = Modifier.height(8.dp))
                     }
 
-                    // Primary Continuous Hands-Free Action Button
+                    // Primary Continuous Hands-Free Action Button (Start or Pause — never Resume)
                     IconButton(
                         onClick = {
                             val granted = ContextCompat.checkSelfPermission(
@@ -283,8 +284,6 @@ fun VoiceAssistantScreen(
                                 showMicExplanation = true
                             } else if (isHandsFreeActive && !isHandsFreePaused) {
                                 viewModel.pauseHandsFreeListening()
-                            } else if (isHandsFreePaused) {
-                                viewModel.resumeHandsFreeListening()
                             } else {
                                 viewModel.startHandsFreeListening()
                             }
@@ -305,10 +304,9 @@ fun VoiceAssistantScreen(
                         Icon(
                             imageVector = when {
                                 isHandsFreeActive && !isHandsFreePaused -> Icons.Outlined.Pause
-                                isHandsFreePaused -> Icons.Outlined.PlayArrow
                                 else -> Icons.Outlined.Mic
                             },
-                            contentDescription = "Start, Pause or Resume Hands-Free Voice",
+                            contentDescription = "Start or Pause Hands-Free Voice",
                             tint = if (isListening || isHandsFreePaused) GhostPureBlack else GhostWhite,
                             modifier = Modifier.size(30.dp)
                         )
@@ -316,9 +314,9 @@ fun VoiceAssistantScreen(
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = when {
-                            isHandsFreePaused -> "Paused • Tap to resume continuous listening"
-                            isHandsFreeActive -> "Hands-free continuous listening active • Speak anytime"
-                            else -> "Tap mic once for hands-free continuous conversation"
+                            isHandsFreePaused -> "Paused • Tap Start to listen continuously"
+                            isHandsFreeActive -> "Hands-free active • Auto-detects speech and restarts after replies"
+                            else -> "Tap Start once for continuous hands-free conversation"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = GhostSilver
@@ -332,13 +330,21 @@ fun VoiceAssistantScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         GhostOutlinedButton(
-                            text = if (isHandsFreePaused) "Resume" else "Pause",
-                            icon = if (isHandsFreePaused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
-                            enabled = isHandsFreeActive || isHandsFreePaused,
-                            modifier = Modifier.weight(1f).testTag("voice_pause_resume_button"),
+                            text = if (!isHandsFreeActive || isHandsFreePaused) "Start" else "Pause",
+                            icon = if (!isHandsFreeActive || isHandsFreePaused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
+                            modifier = Modifier.weight(1f).testTag("voice_start_pause_button"),
                             onClick = {
-                                if (isHandsFreePaused) viewModel.resumeHandsFreeListening()
-                                else viewModel.pauseHandsFreeListening()
+                                val granted = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (!granted) {
+                                    showMicExplanation = true
+                                } else if (!isHandsFreeActive || isHandsFreePaused) {
+                                    viewModel.startHandsFreeListening()
+                                } else {
+                                    viewModel.pauseHandsFreeListening()
+                                }
                             }
                         )
 
@@ -444,7 +450,10 @@ fun VoiceAssistantScreen(
 
                 Spacer(modifier = Modifier.height(10.dp))
                 Text("Language & Prosody Test", style = MaterialTheme.typography.labelLarge, color = GhostWhite)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     LanguageMode.entries.forEach { mode ->
                         FilterChip(
                             selected = settings.languageMode == mode,
@@ -546,7 +555,7 @@ fun VoiceAssistantScreen(
                 Text("Hands-Free & Wake Word Service", style = MaterialTheme.typography.titleMedium, color = GhostWhite)
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    "Runs continuously with an explicit Android foreground notification (Pause, Resume & Stop) while active.",
+                    "Runs continuously with an explicit Android foreground notification (Pause & Stop) while active.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = GhostSilver
                 )

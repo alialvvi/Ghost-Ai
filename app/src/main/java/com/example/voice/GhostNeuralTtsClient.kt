@@ -60,10 +60,10 @@ class GhostNeuralTtsClient(
 ) {
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(16, TimeUnit.SECONDS)
-            .writeTimeout(12, TimeUnit.SECONDS)
-            .callTimeout(18, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(9, TimeUnit.SECONDS)
             .build()
     }
 
@@ -161,7 +161,7 @@ class GhostNeuralTtsClient(
 
     @OptIn(PublicPreviewAPI::class)
     private suspend fun synthesizeViaFirebaseAi(prompt: String, voiceName: String): SynthesizedAudio =
-        withTimeout(18_000L) {
+        withTimeout(8_000L) {
             val model = Firebase.ai.generativeModel(
                 modelName = GEMINI_TTS_MODEL,
                 generationConfig = generationConfig {
@@ -404,6 +404,7 @@ class GhostNeuralTtsClient(
             val langHint = when (languageMode) {
                 LanguageMode.URDU -> "Speak clear, warm Pakistani Urdu with natural phrasing, smooth pauses at punctuation, and genuine human emotion."
                 LanguageMode.ROMAN_URDU -> "Read this Roman Urdu and English smoothly in a natural Pakistani conversational accent with expressive inflection and clear pauses."
+                LanguageMode.HINDI -> "Speak clear, natural conversational Hindi with smooth pauses at punctuation and warm male delivery."
                 LanguageMode.ENGLISH -> "Speak in a calm, confident, emotionally expressive deep male voice with subtle warmth, emphasis, and natural pauses."
             }
             return """

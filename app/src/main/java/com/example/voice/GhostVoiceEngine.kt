@@ -35,12 +35,13 @@ import java.util.concurrent.ConcurrentHashMap
 private const val TAG = "GhostVoiceEngine"
 
 enum class VoiceLoopState(val label: String) {
-    IDLE("Ready"),
-    LISTENING("Listening"),
-    PAUSED("Paused"),
-    PROCESSING("Processing"),
-    SPEAKING("Speaking"),
-    ERROR("Error")
+    IDLE("IDLE"),
+    LISTENING("LISTENING"),
+    THINKING("THINKING"),
+    SPEAKING("SPEAKING"),
+    PAUSED("PAUSED"),
+    STOPPED("STOPPED"),
+    ERROR("ERROR")
 }
 
 enum class TtsBackendMode(val label: String, val isNeural: Boolean) {
@@ -115,6 +116,9 @@ class GhostVoiceEngine(
 
     @Volatile
     private var lastSpokenAtMs: Long = 0L
+
+    @Volatile
+    private var hasEverStopped: Boolean = false
 
     @Volatile
     internal var speechAvailabilityOverride: Boolean? = null
@@ -227,7 +231,21 @@ class GhostVoiceEngine(
                             if (utteranceId.startsWith("SYNTH_")) return
                         }
                         if (utteranceId == null || utteranceId.endsWith("_FINAL")) {
-                            mainScope.launch { onSpeechCompleted() }
+                            mainScope.launch {
+                                reportTtsFailure("Android Text-to-Speech playback failed on this device.")
+                            }
+                        }
+                    }
+
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        if (utteranceId != null) {
+                            pendingSynthUtterances.remove(utteranceId)?.complete(false)
+                            if (utteranceId.startsWith("SYNTH_")) return
+                        }
+                        if (utteranceId == null || utteranceId.endsWith("_FINAL")) {
+                            mainScope.launch {
+                                reportTtsFailure("Android Text-to-Speech playback error ($errorCode).")
+                            }
                         }
                     }
                 })
@@ -248,14 +266,26 @@ class GhostVoiceEngine(
             } else {
                 _ttsReady.value = false
                 pendingSpeechAfterTtsInit = null
-                _voiceError.value = "Android Text-to-Speech engine unavailable on this device."
+                val hadPendingSpeech = _isSpeaking.value || isPreparingSpeech
+                _ttsStatusDetail.value = "Text-to-Speech engine unavailable (init status $status)."
+                if (hadPendingSpeech) {
+                    reportTtsFailure("Text-to-Speech engine failed to initialize on this device (status $status).")
+                } else {
+                    _voiceError.value = "Android Text-to-Speech engine unavailable on this device."
+                }
                 Log.e(TAG, "TTS init failed with status=$status")
-                onSpeechCompleted()
             }
         }
     }
 
-    private fun onSpeechCompleted() {
+    private fun reportTtsFailure(reason: String) {
+        _voiceError.value = reason
+        _ttsStatusDetail.value = reason
+        Log.e(TAG, reason)
+        onSpeechCompleted(preserveErrorState = !_isHandsFreeActive.value)
+    }
+
+    private fun onSpeechCompleted(preserveErrorState: Boolean = false) {
         ttsTimeoutJob?.cancel()
         ttsTimeoutJob = null
         isPreparingSpeech = false
@@ -271,19 +301,26 @@ class GhostVoiceEngine(
                 isListening = _isListening.value
             )
         ) {
-            scheduleHandsFreeRearm(delayMs = 850L)
+            scheduleHandsFreeRearm(delayMs = 550L)
         } else if (!_isListening.value && !isProcessingResponse) {
-            _voiceLoopState.value = if (_isHandsFreePaused.value) VoiceLoopState.PAUSED else VoiceLoopState.IDLE
+            _voiceLoopState.value = when {
+                preserveErrorState -> VoiceLoopState.ERROR
+                _isHandsFreePaused.value -> VoiceLoopState.PAUSED
+                hasEverStopped -> VoiceLoopState.STOPPED
+                else -> VoiceLoopState.IDLE
+            }
         }
     }
 
-    fun markProcessing() {
+    fun markThinking() {
         isProcessingResponse = true
         handsFreeRearmJob?.cancel()
         if (!_isListening.value && !_isSpeaking.value && !isPreparingSpeech) {
-            _voiceLoopState.value = VoiceLoopState.PROCESSING
+            _voiceLoopState.value = VoiceLoopState.THINKING
         }
     }
+
+    fun markProcessing() = markThinking()
 
     private fun isLikelyFemaleVoice(voice: Voice): Boolean {
         val nameLower = voice.name.lowercase()
@@ -315,7 +352,7 @@ class GhostVoiceEngine(
         }
         val eligible = allVoices.filter { voice ->
             val lang = voice.locale.language.lowercase()
-            (lang == "en" || lang == "ur") && !isLikelyFemaleVoice(voice)
+            (lang == "en" || lang == "ur" || lang == "hi") && !isLikelyFemaleVoice(voice)
         }
         _hasVerifiedMaleVoice.value = eligible.any { isLikelyMaleVoice(it) }
         val filtered = eligible
@@ -353,6 +390,7 @@ class GhostVoiceEngine(
         val targetLocale = when (languageMode) {
             LanguageMode.URDU -> Locale("ur", "PK")
             LanguageMode.ROMAN_URDU -> Locale("en", "GB")
+            LanguageMode.HINDI -> Locale("hi", "IN")
             LanguageMode.ENGLISH -> Locale("en", "US")
         }
 
@@ -475,7 +513,7 @@ class GhostVoiceEngine(
     private fun speakWithAndroidTtsProsody(clean: String, interruptPrevious: Boolean) {
         val engine = tts
         if (engine == null) {
-            onSpeechCompleted()
+            reportTtsFailure("Android Text-to-Speech engine is unavailable.")
             return
         }
         if (!_ttsReady.value) {
@@ -485,11 +523,10 @@ class GhostVoiceEngine(
             _voiceLoopState.value = VoiceLoopState.SPEAKING
             ttsTimeoutJob?.cancel()
             ttsTimeoutJob = mainScope.launch {
-                delay(3500L)
+                delay(4000L)
                 if (!_ttsReady.value && pendingSpeechAfterTtsInit != null) {
                     pendingSpeechAfterTtsInit = null
-                    Log.w(TAG, "Android TTS init timed out; releasing speaking lock cleanly.")
-                    onSpeechCompleted()
+                    reportTtsFailure("Text-to-Speech engine did not finish initializing on this device.")
                 }
             }
             return
@@ -514,7 +551,7 @@ class GhostVoiceEngine(
         androidSpeakJob = ioScope.launch {
             var completedViaSynth = true
             for ((idx, chunk) in chunks.withIndex()) {
-                if (! _isSpeaking.value) {
+                if (!_isSpeaking.value) {
                     completedViaSynth = false
                     break
                 }
@@ -533,7 +570,7 @@ class GhostVoiceEngine(
                         completedViaSynth = false
                         break
                     }
-                    val ok = withTimeoutOrNull(2800L) { doneSignal.await() } ?: false
+                    val ok = withTimeoutOrNull(2600L) { doneSignal.await() } ?: false
                     if (!ok || !synthFile.exists() || synthFile.length() <= 44L) {
                         completedViaSynth = false
                         break
@@ -565,7 +602,7 @@ class GhostVoiceEngine(
             } else if (_isSpeaking.value) {
                 // Direct fallback to TextToSpeech.speak driven by onRangeStart / onAudioAvailable
                 mainScope.launch {
-                    speakViaDirectSystemTts(engine, chunks, interruptPrevious = true)
+                    speakViaDirectSystemTts(engine, chunks, clean.length, interruptPrevious = true)
                 }
             }
         }
@@ -574,6 +611,7 @@ class GhostVoiceEngine(
     private fun speakViaDirectSystemTts(
         engine: TextToSpeech,
         chunks: List<ProsodyChunk>,
+        totalChars: Int,
         interruptPrevious: Boolean
     ) {
         if (interruptPrevious) engine.stop()
@@ -601,7 +639,18 @@ class GhostVoiceEngine(
             }
         }
         if (!enqueuedOk) {
-            onSpeechCompleted()
+            reportTtsFailure("Android Text-to-Speech rejected speech playback.")
+        } else {
+            // Safety watchdog so hands-free never deadlocks in SPEAKING if an OEM engine drops onDone
+            ttsTimeoutJob?.cancel()
+            val expectedTimeoutMs = (4_500L + (totalChars * 140L)).coerceIn(6_000L, 45_000L)
+            ttsTimeoutJob = mainScope.launch {
+                delay(expectedTimeoutMs)
+                if (_isSpeaking.value) {
+                    Log.w(TAG, "Direct TTS completion watchdog elapsed after ${expectedTimeoutMs}ms; unlocking hands-free loop.")
+                    onSpeechCompleted()
+                }
+            }
         }
     }
 
@@ -653,6 +702,7 @@ class GhostVoiceEngine(
     ) {
         _isHandsFreeActive.value = false
         _isHandsFreePaused.value = false
+        hasEverStopped = false
         isProcessingResponse = false
         consecutiveSilentTurns = 0
         consecutiveWakeMisses = 0
@@ -674,6 +724,7 @@ class GhostVoiceEngine(
         handsFreeOnCommand = onCommandRecognized
         handsFreeOnError = onError
 
+        hasEverStopped = false
         _isHandsFreeActive.value = true
         _isHandsFreePaused.value = false
         isProcessingResponse = false
@@ -701,31 +752,9 @@ class GhostVoiceEngine(
         _voiceLoopState.value = VoiceLoopState.PAUSED
     }
 
-    fun resumeHandsFree(
-        languageMode: LanguageMode = currentLanguageMode,
-        requireWakeWord: Boolean = handsFreeRequireWakeWord,
-        wakeWord: String = handsFreeWakeWord
-    ) {
-        currentLanguageMode = languageMode
-        handsFreeRequireWakeWord = requireWakeWord
-        handsFreeWakeWord = wakeWord.ifBlank { "Hey Ghost" }
-        _isHandsFreeActive.value = true
-        _isHandsFreePaused.value = false
-        isProcessingResponse = false
-        consecutiveSilentTurns = 0
-        consecutiveWakeMisses = 0
-        urduLocaleFallbackUsed = false
-        _voiceError.value = null
-        handsFreeRearmJob?.cancel()
-        beginRecognizerTurn(
-            languageMode = languageMode,
-            onFinalResult = { spoken -> handleHandsFreeUtterance(spoken) },
-            onError = { err -> handsFreeOnError?.invoke(err) }
-        )
-    }
-
     fun stopHandsFreeLoop() {
         activeTurnToken++
+        hasEverStopped = true
         isProcessingResponse = false
         consecutiveSilentTurns = 0
         consecutiveWakeMisses = 0
@@ -736,7 +765,20 @@ class GhostVoiceEngine(
         handsFreeOnError = null
         stopRecognizerInternal(keepHandsFreeActive = false)
         interruptSpeakingInternal(rearmHandsFreeAfter = false)
-        _voiceLoopState.value = VoiceLoopState.IDLE
+        _voiceLoopState.value = VoiceLoopState.STOPPED
+    }
+
+    fun stopHandsFreeListeningAndKeepVoiceConfirmation() {
+        activeTurnToken++
+        hasEverStopped = true
+        consecutiveSilentTurns = 0
+        consecutiveWakeMisses = 0
+        _isHandsFreeActive.value = false
+        _isHandsFreePaused.value = false
+        handsFreeRearmJob?.cancel()
+        handsFreeOnCommand = null
+        handsFreeOnError = null
+        stopRecognizerInternal(keepHandsFreeActive = false)
     }
 
     private fun handleHandsFreeUtterance(spoken: String) {
@@ -748,20 +790,15 @@ class GhostVoiceEngine(
         )
         if (extracted == null) {
             consecutiveWakeMisses++
-            if (consecutiveWakeMisses <= MAX_WAKE_WORD_MISSES_BEFORE_PAUSE &&
-                _isHandsFreeActive.value &&
-                !_isHandsFreePaused.value
-            ) {
-                scheduleHandsFreeRearm(1000L)
-            } else if (_isHandsFreeActive.value) {
-                pauseHandsFree()
+            if (_isHandsFreeActive.value && !_isHandsFreePaused.value) {
+                scheduleHandsFreeRearm(750L)
             }
             return
         }
         consecutiveWakeMisses = 0
         isProcessingResponse = true
         handsFreeRearmJob?.cancel()
-        _voiceLoopState.value = VoiceLoopState.PROCESSING
+        _voiceLoopState.value = VoiceLoopState.THINKING
         handsFreeOnCommand?.invoke(extracted)
         // Re-arming NEVER happens here on a blind timer.
         // Either onSpeechCompleted() re-arms after voice reply finishes, or
@@ -779,9 +816,9 @@ class GhostVoiceEngine(
                 isListening = _isListening.value
             )
         ) {
-            scheduleHandsFreeRearm(800L)
+            scheduleHandsFreeRearm(650L)
         } else if (!_isHandsFreeActive.value && !_isSpeaking.value && !isPreparingSpeech && !_isListening.value) {
-            _voiceLoopState.value = VoiceLoopState.IDLE
+            _voiceLoopState.value = if (hasEverStopped) VoiceLoopState.STOPPED else VoiceLoopState.IDLE
         }
     }
 
@@ -933,7 +970,7 @@ class GhostVoiceEngine(
                     _partialTranscript.value = text
                     if (text.isNotEmpty()) {
                         consecutiveSilentTurns = 0
-                        _voiceLoopState.value = VoiceLoopState.PROCESSING
+                        _voiceLoopState.value = VoiceLoopState.THINKING
                         onFinalResult(text)
                     } else {
                         handleRecognizerErrorInternal(
@@ -960,6 +997,7 @@ class GhostVoiceEngine(
             val langTag = overrideLanguageTag ?: when (languageMode) {
                 LanguageMode.URDU -> "ur-PK"
                 LanguageMode.ROMAN_URDU -> "en-PK"
+                LanguageMode.HINDI -> "hi-IN"
                 LanguageMode.ENGLISH -> "en-US"
             }
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -967,8 +1005,8 @@ class GhostVoiceEngine(
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, langTag)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1300L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1600L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
             }
             recognizer.startListening(intent)
             _isListening.value = true
@@ -1023,7 +1061,11 @@ class GhostVoiceEngine(
                 }
             }
             HandsFreeErrorDecision.REARM_AFTER_BACKOFF -> {
-                val backoffMs = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1200L else 2000L
+                val backoffMs = when {
+                    error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 900L
+                    consecutiveSilentTurns > 3 -> 1400L
+                    else -> 650L
+                }
                 if (!suppressActualRecognizerRestart) {
                     scheduleHandsFreeRearm(backoffMs)
                 }
@@ -1087,7 +1129,7 @@ class GhostVoiceEngine(
                     _audioSpectrum.value = GhostNeuralTtsClient.ZERO_SPECTRUM
                 }
                 if (!keepHandsFreeActive && !_isSpeaking.value && !isPreparingSpeech && !isProcessingResponse) {
-                    _voiceLoopState.value = VoiceLoopState.IDLE
+                    _voiceLoopState.value = if (hasEverStopped) VoiceLoopState.STOPPED else VoiceLoopState.IDLE
                 }
             }
         }
@@ -1183,7 +1225,10 @@ class GhostVoiceEngine(
         ): HandsFreeErrorDecision {
             val isLocaleError = errorCode == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
                 errorCode == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE
-            if (isLocaleError && languageMode == LanguageMode.URDU && !localeFallbackAlreadyUsed) {
+            if (isLocaleError &&
+                (languageMode == LanguageMode.URDU || languageMode == LanguageMode.HINDI) &&
+                !localeFallbackAlreadyUsed
+            ) {
                 return HandsFreeErrorDecision.RETRY_FALLBACK_LOCALE
             }
             if (!isHandsFreeActive) {
@@ -1206,13 +1251,10 @@ class GhostVoiceEngine(
                 errorCode == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
                 errorCode == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
             ) {
-                return if (consecutiveSilentTurnsAfterError <= MAX_CONSECUTIVE_SILENT_TURNS) {
-                    HandsFreeErrorDecision.REARM_AFTER_BACKOFF
-                } else {
-                    HandsFreeErrorDecision.PAUSE_AFTER_SILENCE
-                }
+                // Continuous hands-free mode keeps listening automatically without trapping user on a Resume button.
+                return HandsFreeErrorDecision.REARM_AFTER_BACKOFF
             }
-            return HandsFreeErrorDecision.PAUSE_AFTER_SILENCE
+            return HandsFreeErrorDecision.REARM_AFTER_BACKOFF
         }
 
         fun sanitizeTextForSpeech(raw: String): String {

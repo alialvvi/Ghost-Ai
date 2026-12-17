@@ -44,7 +44,9 @@ import com.example.ui.components.*
 import com.example.ui.navigation.GhostRoute
 import com.example.ui.theme.*
 import com.example.viewmodel.AiStreamState
+import com.example.viewmodel.GeminiConnectionBadgeState
 import com.example.viewmodel.GhostViewModel
+import com.example.voice.VoiceLoopState
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import java.text.SimpleDateFormat
@@ -85,6 +87,9 @@ fun DashboardScreen(
     val activeNotifications by viewModel.activeNotifications.collectAsStateWithLifecycle()
     val tasks by viewModel.tasks.collectAsStateWithLifecycle()
     val reminders by viewModel.reminders.collectAsStateWithLifecycle()
+    val isHandsFreeActive by viewModel.isHandsFreeActive.collectAsStateWithLifecycle()
+    val ttsReady by viewModel.ttsReady.collectAsStateWithLifecycle()
+    val liveServices by viewModel.liveServiceStatus.collectAsStateWithLifecycle()
 
     var homePrompt by remember { mutableStateOf("") }
     var showMicPermissionRationale by remember { mutableStateOf(false) }
@@ -304,14 +309,53 @@ fun DashboardScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = GhostSilver
                     )
+                    // Truthful per-service runtime status (never hardcodes a generic ONLINE MODE claim)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .testTag("dashboard_service_status_row"),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        StatusBadge(
+                            label = "Gemini: ${liveServices.geminiStatus.label}",
+                            active = liveServices.geminiStatus == GeminiConnectionBadgeState.CONNECTED,
+                            activeColor = GhostSuccess,
+                            inactiveColor = if (liveServices.geminiStatus == GeminiConnectionBadgeState.ERROR) GhostCrimsonBright else GhostWarning
+                        )
+                        StatusBadge(
+                            label = if (liveServices.webSearchAvailable) "Web Search: Available" else "Web Search: Unavailable",
+                            active = liveServices.webSearchAvailable,
+                            activeColor = GhostSuccess,
+                            inactiveColor = GhostSilver
+                        )
+                        StatusBadge(
+                            label = if (liveServices.youtubeSearchAvailable) "YouTube: Available" else "YouTube: Unavailable",
+                            active = liveServices.youtubeSearchAvailable,
+                            activeColor = GhostSuccess,
+                            inactiveColor = GhostSilver
+                        )
+                        StatusBadge(
+                            label = if (liveServices.visionOcrAvailable) "Vision OCR: Available" else "Vision OCR: Unavailable",
+                            active = liveServices.visionOcrAvailable,
+                            activeColor = GhostSuccess,
+                            inactiveColor = GhostSilver
+                        )
+                        StatusBadge(
+                            label = if (liveServices.cloudSyncConnected) "Cloud Sync: Connected" else "Cloud Sync: Disconnected",
+                            active = liveServices.cloudSyncConnected,
+                            activeColor = GhostSuccess,
+                            inactiveColor = GhostSilver
+                        )
+                    }
                     Text(
-                        text = if (isOnline) {
-                            "ONLINE MODE: Gemini reasoning, Web/YouTube search, Vision OCR & Cloud Sync active."
-                        } else {
-                            "OFFLINE MODE: Local phone controls, Accessibility, Macros, Notes, Tasks & Memory active (cloud AI/search paused)."
-                        },
+                        text = liveServices.geminiDetail,
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (isOnline) GhostSuccess else GhostWarning
+                        color = when (liveServices.geminiStatus) {
+                            GeminiConnectionBadgeState.CONNECTED -> GhostSuccess
+                            GeminiConnectionBadgeState.ERROR -> GhostCrimsonBright
+                            GeminiConnectionBadgeState.DISCONNECTED -> GhostWarning
+                        }
                     )
                     Row(
                         modifier = Modifier
@@ -382,22 +426,71 @@ fun DashboardScreen(
 
                         Spacer(modifier = Modifier.height(14.dp))
 
-                        val isHandsFreePaused by viewModel.isHandsFreePaused.collectAsStateWithLifecycle()
+                        val hasMicPermission = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        val speakerStatusText = when {
+                            voiceError != null && !ttsReady -> "Error"
+                            isSpeaking -> "Speaking"
+                            !settings.autoSpeakReplies -> "Off"
+                            ttsReady -> "Ready"
+                            else -> "Initializing"
+                        }
+                        val handsFreeLabel = when {
+                            isHandsFreePaused -> "Paused"
+                            isHandsFreeActive -> "Active"
+                            voiceLoopState == VoiceLoopState.STOPPED -> "Stopped"
+                            else -> "Idle"
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .testTag("dashboard_voice_telemetry_row"),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            StatusBadge(
+                                label = "Mic: ${if (hasMicPermission) "Granted" else "Required"}",
+                                active = hasMicPermission,
+                                activeColor = GhostSuccess,
+                                inactiveColor = GhostWarning
+                            )
+                            StatusBadge(
+                                label = "Hands-Free: $handsFreeLabel",
+                                active = isHandsFreeActive && !isHandsFreePaused,
+                                activeColor = GhostCrimsonBright,
+                                inactiveColor = GhostSilver
+                            )
+                            StatusBadge(
+                                label = "TTS: $speakerStatusText",
+                                active = settings.autoSpeakReplies && ttsReady && voiceError == null,
+                                activeColor = GhostSuccess,
+                                inactiveColor = if (voiceError != null) GhostCrimsonBright else GhostWarning
+                            )
+                            StatusBadge(
+                                label = "State: ${voiceLoopState.label}",
+                                active = voiceLoopState == VoiceLoopState.LISTENING || voiceLoopState == VoiceLoopState.SPEAKING,
+                                activeColor = GhostCrimsonBright,
+                                inactiveColor = GhostSilver
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             GhostPrimaryButton(
                                 text = when {
-                                    isListening -> "Pause Listening"
-                                    isHandsFreePaused -> "Resume GHOST"
-                                    isSpeaking -> "Interrupt Ghost"
-                                    else -> "Talk to GHOST"
+                                    isListening -> "Pause"
+                                    isSpeaking -> "Stop Voice"
+                                    else -> "Start Hands-Free"
                                 },
                                 icon = when {
                                     isListening -> Icons.Outlined.Pause
-                                    isHandsFreePaused -> Icons.Outlined.PlayArrow
                                     isSpeaking -> Icons.Outlined.VolumeOff
                                     else -> Icons.Outlined.Mic
                                 },
@@ -406,19 +499,23 @@ fun DashboardScreen(
                                 onClick = {
                                     when {
                                         isListening -> viewModel.pauseHandsFreeListening()
-                                        isHandsFreePaused -> viewModel.resumeHandsFreeListening()
                                         isSpeaking -> viewModel.interruptVoiceSpeaking()
                                         else -> {
-                                            val granted = ContextCompat.checkSelfPermission(
-                                                context,
-                                                Manifest.permission.RECORD_AUDIO
-                                            ) == PackageManager.PERMISSION_GRANTED
-                                            if (granted) viewModel.startHandsFreeListening()
+                                            if (hasMicPermission) viewModel.startHandsFreeListening()
                                             else showMicPermissionRationale = true
                                         }
                                     }
                                 }
                             )
+
+                            if (isHandsFreeActive || isSpeaking || isListening) {
+                                GhostOutlinedButton(
+                                    text = "Stop",
+                                    icon = Icons.Outlined.StopCircle,
+                                    modifier = Modifier.testTag("dashboard_stop_voice_button"),
+                                    onClick = { viewModel.stopVoicePlaybackAndListening() }
+                                )
+                            }
 
                             IconButton(
                                 onClick = { onNavigate(GhostRoute.VOICE) },

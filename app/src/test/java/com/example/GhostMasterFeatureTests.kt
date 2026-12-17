@@ -6,6 +6,8 @@ import android.speech.SpeechRecognizer
 import androidx.test.core.app.ApplicationProvider
 import com.example.ai.AiEngineMode
 import com.example.ai.ApiConnectionState
+import com.example.ai.GeminiApiConfigUiState
+import com.example.ai.GeminiDiagnosticResult
 import com.example.ai.GeminiKeyStore
 import com.example.ai.GhostAiRepository
 import com.example.ai.GhostPersonaFormatter
@@ -27,20 +29,28 @@ import com.example.permissions.PermissionCategory
 import com.example.ui.components.GhostBackgroundState
 import com.example.ui.components.resolveGhostBackgroundState
 import com.example.viewmodel.AiStreamState
+import com.example.viewmodel.GeminiConnectionBadgeState
+import com.example.viewmodel.GhostViewModel
 import com.example.voice.GhostNeuralTtsClient
 import com.example.voice.GhostVoiceEngine
 import com.example.voice.HandsFreeErrorDecision
 import com.example.voice.VoiceLoopState
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import android.os.Looper
+import org.robolectric.Shadows
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.sin
 import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
+import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseOptions
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -532,7 +542,7 @@ class GhostMasterFeatureTests {
             )
         )
         assertEquals(
-            HandsFreeErrorDecision.PAUSE_AFTER_SILENCE,
+            HandsFreeErrorDecision.REARM_AFTER_BACKOFF,
             GhostVoiceEngine.resolveRecognizerErrorDecision(
                 errorCode = SpeechRecognizer.ERROR_NO_MATCH,
                 isHandsFreeActive = true,
@@ -610,19 +620,26 @@ class GhostMasterFeatureTests {
         )
         assertTrue(engine.isHandsFreeActive.value)
 
-        // First silent turn requests rearm, second consecutive silent turn automatically pauses (stops ringing)
+        // Continuous hands-free mode keeps listening automatically without trapping user on a Resume button
         engine.simulateRecognizerErrorForTest(SpeechRecognizer.ERROR_NO_MATCH)
         assertFalse(engine.isHandsFreePaused.value)
         engine.simulateRecognizerErrorForTest(SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
-        assertTrue("Second silent turn must pause instead of ringing forever", engine.isHandsFreePaused.value)
-        assertEquals(VoiceLoopState.PAUSED, engine.voiceLoopState.value)
+        assertFalse("Continuous hands-free must never auto-pause into a Resume gate", engine.isHandsFreePaused.value)
+        assertTrue(engine.isHandsFreeActive.value)
 
-        // Pause & Stop cleanly terminate
-        engine.resumeHandsFree()
-        assertFalse(engine.isHandsFreePaused.value)
+        // Pause & Restart cleanly without Resume
         engine.pauseHandsFree()
         assertTrue(engine.isHandsFreePaused.value)
         assertEquals(VoiceLoopState.PAUSED, engine.voiceLoopState.value)
+
+        engine.startHandsFreeLoop(
+            languageMode = LanguageMode.ENGLISH,
+            requireWakeWord = false,
+            wakeWord = "Hey Ghost",
+            onCommandRecognized = {}
+        )
+        assertFalse(engine.isHandsFreePaused.value)
+        assertTrue(engine.isHandsFreeActive.value)
 
         // Speaking isolates recognizer cleanly
         engine.applyVoiceConfiguration(LanguageMode.ENGLISH, 0.74f, 0.94f, "", "Charon", enableNeuralVoice = false)
@@ -634,7 +651,7 @@ class GhostMasterFeatureTests {
         assertFalse(engine.isHandsFreeActive.value)
         assertFalse(engine.isListening.value)
         assertFalse(engine.isSpeaking.value)
-        assertEquals(VoiceLoopState.IDLE, engine.voiceLoopState.value)
+        assertEquals(VoiceLoopState.STOPPED, engine.voiceLoopState.value)
 
         engine.release()
     }
@@ -644,8 +661,12 @@ class GhostMasterFeatureTests {
         assertTrue(GhostCommandInterpreter.parse("dial") is CommandIntent.OpenDialer)
         assertTrue(GhostCommandInterpreter.parse("open dialer") is CommandIntent.OpenDialer)
         assertEquals(
-            CommandIntent.OpenSettings(SettingsPanel.MAIN_SETTINGS),
+            CommandIntent.NavigateInApp("settings", "Settings"),
             GhostCommandInterpreter.parse("open settings")
+        )
+        assertEquals(
+            CommandIntent.OpenSettings(SettingsPanel.MAIN_SETTINGS),
+            GhostCommandInterpreter.parse("system settings")
         )
         assertEquals(
             CommandIntent.OpenSettings(SettingsPanel.WIFI),
@@ -713,7 +734,7 @@ class GhostMasterFeatureTests {
         engine.stopHandsFreeLoop()
         assertFalse("Stop must terminate speaking immediately", engine.isSpeaking.value)
         assertFalse("Stop must terminate hands-free listening", engine.isHandsFreeActive.value)
-        assertEquals(VoiceLoopState.IDLE, engine.voiceLoopState.value)
+        assertEquals(VoiceLoopState.STOPPED, engine.voiceLoopState.value)
 
         engine.release()
     }
@@ -758,7 +779,7 @@ class GhostMasterFeatureTests {
         )
         assertEquals(
             GhostBackgroundState.THINKING,
-            resolveGhostBackgroundState(VoiceLoopState.PROCESSING, isSpeaking = false, isListening = false, isHandsFreePaused = false, streamState = AiStreamState.Loading, voiceError = null)
+            resolveGhostBackgroundState(VoiceLoopState.THINKING, isSpeaking = false, isListening = false, isHandsFreePaused = false, streamState = AiStreamState.Loading, voiceError = null)
         )
         assertEquals(
             GhostBackgroundState.SPEAKING,
@@ -769,10 +790,14 @@ class GhostMasterFeatureTests {
             resolveGhostBackgroundState(VoiceLoopState.PAUSED, isSpeaking = false, isListening = false, isHandsFreePaused = true, streamState = AiStreamState.Idle, voiceError = null)
         )
         assertEquals(
+            GhostBackgroundState.IDLE,
+            resolveGhostBackgroundState(VoiceLoopState.STOPPED, isSpeaking = false, isListening = false, isHandsFreePaused = false, streamState = AiStreamState.Idle, voiceError = null)
+        )
+        assertEquals(
             GhostBackgroundState.ERROR,
             resolveGhostBackgroundState(VoiceLoopState.ERROR, isSpeaking = false, isListening = false, isHandsFreePaused = false, streamState = AiStreamState.Error("Timeout"), voiceError = "Mic error")
         )
-        // Automatically transitions back to LISTENING when hands-free resumes after TTS finishes
+        // Automatically transitions back to LISTENING after TTS finishes
         assertEquals(
             GhostBackgroundState.LISTENING,
             resolveGhostBackgroundState(VoiceLoopState.LISTENING, isSpeaking = false, isListening = true, isHandsFreePaused = false, streamState = AiStreamState.Idle, voiceError = null)
@@ -968,7 +993,7 @@ class GhostMasterFeatureTests {
 
             // Turn 1: "Hello"
             engine.simulateRecognizerResultForTest("Hello")
-            assertEquals(VoiceLoopState.PROCESSING, engine.voiceLoopState.value)
+            assertEquals(VoiceLoopState.THINKING, engine.voiceLoopState.value)
             val turn1User = ChatMessageEntity(sessionId = sid, role = "user", content = "Hello")
             db.chatDao().insertMessage(turn1User)
             val reply1 = repo.streamChatReply(
@@ -987,7 +1012,7 @@ class GhostMasterFeatureTests {
 
             // Turn 2: consecutive second question with synced history
             engine.simulateRecognizerResultForTest("What is 2 plus 2?")
-            assertEquals(VoiceLoopState.PROCESSING, engine.voiceLoopState.value)
+            assertEquals(VoiceLoopState.THINKING, engine.voiceLoopState.value)
             val historyBeforeTurn2 = db.chatDao().getMessagesOnce(sid)
             assertEquals(2, historyBeforeTurn2.size)
             db.chatDao().insertMessage(ChatMessageEntity(sessionId = sid, role = "user", content = "What is 2 plus 2?"))
@@ -1006,13 +1031,13 @@ class GhostMasterFeatureTests {
             assertEquals(4, allMessages.size)
             assertEquals(listOf("Hello", "Hello Boss, I am listening.", "What is 2 plus 2?", "2 plus 2 equals 4, Boss."), allMessages.map { it.content })
 
-            // Pause -> Resume -> Stop cleanly
+            // Pause -> Stop cleanly
             engine.pauseHandsFree()
             assertTrue(engine.isHandsFreePaused.value)
             engine.stopHandsFreeLoop()
             assertFalse(engine.isHandsFreeActive.value)
             assertFalse(engine.isSpeaking.value)
-            assertEquals(VoiceLoopState.IDLE, engine.voiceLoopState.value)
+            assertEquals(VoiceLoopState.STOPPED, engine.voiceLoopState.value)
         } finally {
             server.stop(0)
             engine.release()
@@ -1021,4 +1046,187 @@ class GhostMasterFeatureTests {
             db.chatDao().deleteSession(sid)
         }
     }
+
+    @Test
+    fun voiceCommandRouter_supportsAllRequiredCommandsMultilingualHindiUrduAndStopListening() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val pc = PhoneControlEngine(context)
+
+        // Required navigation commands
+        assertEquals(CommandIntent.NavigateInApp("settings", "Settings"), GhostCommandInterpreter.parse("open settings"))
+        assertEquals(CommandIntent.NavigateInApp("settings", "Settings"), GhostCommandInterpreter.parse("open app settings"))
+        assertEquals(CommandIntent.NavigateInApp("dashboard", "Dashboard"), GhostCommandInterpreter.parse("open dashboard"))
+        assertTrue(GhostCommandInterpreter.parse("open camera") is CommandIntent.OpenCamera)
+        assertEquals(CommandIntent.OpenSettings(SettingsPanel.MAIN_SETTINGS), GhostCommandInterpreter.parse("open system settings"))
+
+        // Hardware & utility commands
+        assertEquals(CommandIntent.ToggleFlashlight(true), GhostCommandInterpreter.parse("turn on flashlight"))
+        assertEquals(CommandIntent.ToggleFlashlight(false), GhostCommandInterpreter.parse("turn off flashlight"))
+        assertTrue(GhostCommandInterpreter.parse("tell me the time") is CommandIntent.TellTime)
+        assertTrue(GhostCommandInterpreter.parse("samay kya hua") is CommandIntent.TellTime)
+        assertTrue(GhostCommandInterpreter.parse("waqt kya hai") is CommandIntent.TellTime)
+
+        val currentTime = pc.getCurrentFormattedTime()
+        assertTrue(currentTime.success)
+        assertTrue("Time string should contain colon: ${currentTime.message}", currentTime.message.contains(":") && currentTime.message.isNotBlank())
+
+        // YouTube search must strip "for "
+        val yt = GhostCommandInterpreter.parse("search youtube for lo-fi coding beats")
+        assertTrue(yt is CommandIntent.SearchYouTube)
+        assertEquals("lo-fi coding beats", (yt as CommandIntent.SearchYouTube).query)
+
+        // Stop listening across English, Urdu, Roman Urdu, Hindi
+        assertTrue(GhostCommandInterpreter.parse("stop listening") is CommandIntent.StopListening)
+        assertTrue(GhostCommandInterpreter.parse("band karo") is CommandIntent.StopListening)
+        assertTrue(GhostCommandInterpreter.parse("सुनना बंद करो") is CommandIntent.StopListening)
+
+        // Hindi language persona formatting & tag verification
+        assertEquals("hi-IN", LanguageMode.HINDI.localeTag)
+        assertEquals("जी Boss, मैं सुन रहा हूँ।", GhostPersonaFormatter.formatListeningAcknowledgement("Boss", LanguageMode.HINDI))
+    }
+
+    @Test
+    fun ghostAssistant_scenariosAToF_navigationGeminiTtsAutoRestartAndDisconnect() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        if (FirebaseApp.getApps(context).isEmpty()) {
+            FirebaseApp.initializeApp(
+                context,
+                FirebaseOptions.Builder()
+                    .setApplicationId("1:123456789012:android:testghostai")
+                    .setApiKey("AIzaSyTestExampleKey9876543210wxyz")
+                    .setProjectId("ghost-ai-test-project")
+                    .build()
+            )
+        }
+        val db = GhostDatabase.getInstance(context)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/v1beta/models/gemini-2.5-flash:generateContent") { exchange ->
+            val body = exchange.requestBody.bufferedReader().readText()
+            val text = if (body.contains("Tokyo", ignoreCase = true) || body.contains("Japan", ignoreCase = true)) {
+                "The capital of Japan is Tokyo."
+            } else {
+                "Hello Boss, I am awake and ready."
+            }
+            val resp = """{"candidates":[{"content":{"parts":[{"text":"$text"}]}}]}""".toByteArray(Charsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, resp.size.toLong())
+            exchange.responseBody.use { it.write(resp) }
+        }
+        server.start()
+
+        val vm = GhostViewModel(context, "test_uid_repair")
+        vm.aiRepo.restApiBaseUrl = "http://127.0.0.1:${server.address.port}"
+        vm.aiRepo.keyStore.saveApiKey("AIzaSyTestExampleKey9876543210wxyz", switchToPersonalMode = true)
+        vm.aiRepo.keyStore.setPersonalModelId("gemini-2.5-flash")
+        vm.voiceEngine.speechAvailabilityOverride = true
+        vm.voiceEngine.applyVoiceConfiguration(LanguageMode.ENGLISH, 0.74f, 0.94f, "", "Charon", enableNeuralVoice = false)
+
+        suspend fun flushUiCoroutines(condition: suspend () -> Boolean) {
+            withTimeout(4000L) {
+                while (!condition()) {
+                    Shadows.shadowOf(Looper.getMainLooper()).idle()
+                    delay(30L)
+                }
+            }
+        }
+
+        try {
+            // Scenario A: "Hello GHOST"
+            vm.voiceEngine.startHandsFreeLoop(LanguageMode.ENGLISH, false, "Hey Ghost", onCommandRecognized = {})
+            assertTrue(vm.isHandsFreeActive.value)
+            vm.voiceEngine.simulateRecognizerResultForTest("Hello GHOST")
+            assertEquals(VoiceLoopState.THINKING, vm.voiceLoopState.value)
+
+            // Scenario B: "Open settings" & "Open dashboard" real navigation routes
+            vm.sendUserMessage("open settings", speakReply = false)
+            flushUiCoroutines { vm.pendingNavigationRoute.value == "settings" }
+            assertEquals("settings", vm.pendingNavigationRoute.value)
+            vm.consumeNavigationRoute()
+            assertNull(vm.pendingNavigationRoute.value)
+
+            vm.sendUserMessage("open dashboard", speakReply = false)
+            flushUiCoroutines { vm.pendingNavigationRoute.value == "dashboard" }
+            assertEquals("dashboard", vm.pendingNavigationRoute.value)
+            vm.consumeNavigationRoute()
+
+            // Scenario C + D: Real Gemini question -> synced chat history -> automatic TTS -> unlocked listening after TTS ends
+            val reply = vm.aiRepo.streamChatReply(
+                modelName = "gemini-2.5-flash",
+                languageMode = LanguageMode.ENGLISH,
+                memories = emptyList(),
+                history = emptyList(),
+                userPrompt = "What is the capital of Japan?"
+            ).toList().last()
+            assertEquals("The capital of Japan is Tokyo.", reply)
+            db.chatDao().insertMessage(ChatMessageEntity(sessionId = "default_session", role = "model", content = reply))
+            assertTrue(db.chatDao().getMessagesOnce("default_session").any { it.content == "The capital of Japan is Tokyo." })
+
+            vm.voiceEngine.speak(reply)
+            assertTrue(vm.voiceEngine.isSpeaking.value)
+            vm.voiceEngine.interruptSpeaking()
+            assertFalse(vm.voiceEngine.isSpeaking.value)
+            assertTrue(
+                "Scenario D: recognizer can re-arm right after TTS finishes without pressing Resume",
+                GhostVoiceEngine.canArmRecognizer(
+                    isHandsFreeActive = vm.voiceEngine.isHandsFreeActive.value,
+                    isHandsFreePaused = vm.voiceEngine.isHandsFreePaused.value,
+                    isSpeaking = false,
+                    isPreparingSpeech = false,
+                    isProcessingResponse = false,
+                    isListening = false
+                )
+            )
+
+            // Scenario E: Consecutive command "tell me the time" followed by "stop listening" (zero Resume / zero mic taps)
+            vm.sendUserMessage("tell me the time", speakReply = true)
+            flushUiCoroutines {
+                db.chatDao().getMessagesOnce("default_session").any { it.content.contains("current time is", ignoreCase = true) }
+            }
+            vm.sendUserMessage("stop listening", speakReply = false)
+            flushUiCoroutines { !vm.isHandsFreeActive.value && vm.voiceLoopState.value == VoiceLoopState.STOPPED }
+            assertFalse("Stop listening must disable hands-free active flag", vm.isHandsFreeActive.value)
+            assertEquals(VoiceLoopState.STOPPED, vm.voiceLoopState.value)
+
+            // Scenario F: Disconnected Gemini shows real Disconnected / Error state (never fake ONLINE MODE)
+            val offlineSummary = GhostViewModel.evaluateLiveServiceStatus(
+                isOnline = false,
+                apiConfig = vm.geminiApiConfig.value,
+                diagResult = null,
+                streamState = AiStreamState.Idle,
+                lastGeminiCallSucceeded = null,
+                webSearchCapable = true,
+                youtubeSearchCapable = true,
+                hasCameraOrVisionHardware = true,
+                cloudSyncEnabled = true,
+                hasSignedInUser = true,
+                cloudSyncState = "Synced"
+            )
+            assertEquals(GeminiConnectionBadgeState.DISCONNECTED, offlineSummary.geminiStatus)
+            assertFalse(offlineSummary.webSearchAvailable)
+            assertFalse(offlineSummary.youtubeSearchAvailable)
+            assertFalse(offlineSummary.visionOcrAvailable)
+            assertFalse(offlineSummary.cloudSyncConnected)
+
+            val failedSummary = GhostViewModel.evaluateLiveServiceStatus(
+                isOnline = true,
+                apiConfig = vm.geminiApiConfig.value,
+                diagResult = GeminiDiagnosticResult(false, "", 0L, "HTTP 500 error"),
+                streamState = AiStreamState.Error("HTTP 500 error"),
+                lastGeminiCallSucceeded = false,
+                webSearchCapable = true,
+                youtubeSearchCapable = true,
+                hasCameraOrVisionHardware = true,
+                cloudSyncEnabled = false,
+                hasSignedInUser = false,
+                cloudSyncState = "Error"
+            )
+            assertEquals(GeminiConnectionBadgeState.ERROR, failedSummary.geminiStatus)
+            assertFalse(failedSummary.visionOcrAvailable)
+        } finally {
+            server.stop(0)
+            vm.voiceEngine.release()
+            vm.aiRepo.keyStore.removeApiKey()
+        }
+    }
 }
+

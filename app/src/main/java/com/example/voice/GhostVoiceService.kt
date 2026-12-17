@@ -69,11 +69,12 @@ class GhostVoiceService : Service() {
                             GhostCompanionBus.updateState(CompanionOrbState.LISTENING, "Hands-free listening...")
                         VoiceLoopState.PAUSED ->
                             GhostCompanionBus.updateState(CompanionOrbState.PAUSED, "Hands-free paused")
-                        VoiceLoopState.PROCESSING ->
-                            GhostCompanionBus.updateState(CompanionOrbState.THINKING, "Processing...")
+                        VoiceLoopState.THINKING ->
+                            GhostCompanionBus.updateState(CompanionOrbState.THINKING, "Thinking...")
                         VoiceLoopState.SPEAKING ->
                             GhostCompanionBus.updateState(CompanionOrbState.SPEAKING, "Speaking...")
                         VoiceLoopState.ERROR -> Unit
+                        VoiceLoopState.STOPPED,
                         VoiceLoopState.IDLE ->
                             GhostCompanionBus.updateState(CompanionOrbState.IDLE, "Ready • Tap orb for controls")
                     }
@@ -117,16 +118,6 @@ class GhostVoiceService : Service() {
                     GhostCompanionBus.updateState(CompanionOrbState.PAUSED, "Hands-free paused")
                 }
                 ensureForeground(wakeWord)
-                return START_STICKY
-            }
-            ACTION_RESUME -> {
-                _isPaused.value = false
-                ensureForeground(wakeWord)
-                if (GhostCompanionBus.hasRegisteredHandler()) {
-                    GhostCompanionBus.dispatchResumeListening(this)
-                } else {
-                    startBackgroundHandsFreeLoop()
-                }
                 return START_STICKY
             }
             ACTION_TRIGGER_LISTEN -> {
@@ -207,7 +198,7 @@ class GhostVoiceService : Service() {
             GhostCompanionBus.updateState(
                 CompanionOrbState.PAUSED,
                 status = "Microphone muted",
-                error = "Unmute microphone to resume listening."
+                error = "Unmute microphone before starting listening."
             )
             return
         }
@@ -270,6 +261,11 @@ class GhostVoiceService : Service() {
     ) {
         val parsed = GhostCommandInterpreter.parse(cleanedCommand)
         val pc = phoneControl
+        if (parsed is CommandIntent.StopListening) {
+            stopHandsFree()
+            GhostCompanionBus.updateReply("Stopped voice listening.")
+            return
+        }
         if (parsed !is CommandIntent.GeneralAiQuery && pc != null) {
             val rawMsg = when (parsed) {
                 is CommandIntent.VolumeUp -> pc.volumeUp().message
@@ -278,10 +274,18 @@ class GhostVoiceService : Service() {
                 is CommandIntent.Unmute -> pc.unmuteVolume().message
                 is CommandIntent.SetBrightness -> pc.setBrightnessPercent(parsed.percent).message
                 is CommandIntent.ToggleFlashlight -> pc.toggleFlashlight(parsed.enable).message
+                is CommandIntent.TellTime -> pc.getCurrentFormattedTime().message
                 is CommandIntent.OpenApp -> pc.openAppByNameOrPackage(parsed.target).message
                 is CommandIntent.OpenCamera -> pc.launchSystemCamera().message
                 is CommandIntent.OpenDialer -> pc.launchDialer(parsed.number).message
                 is CommandIntent.OpenSettings -> pc.openSettingsPanel(parsed.panel).message
+                is CommandIntent.NavigateInApp -> {
+                    val launch = Intent(this, MainActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    }
+                    startActivity(launch)
+                    "Opening ${parsed.label} in GHOST AI."
+                }
                 is CommandIntent.SearchWeb -> pc.openWebSearch(parsed.query).message
                 is CommandIntent.SearchYouTube -> pc.openYouTubeSearch(parsed.query).message
                 else -> "Open GHOST AI full assistant to complete this action."
@@ -316,13 +320,14 @@ class GhostVoiceService : Service() {
 
         activeBgRequestJob?.cancel()
         activeBgRequestJob = serviceScope.launch {
-            voiceEngine?.markProcessing()
-            GhostCompanionBus.updateState(CompanionOrbState.THINKING, "Processing...")
+            voiceEngine?.markThinking()
+            GhostCompanionBus.updateState(CompanionOrbState.THINKING, "Thinking...")
             try {
                 val langRule = when (languageMode) {
                     LanguageMode.ENGLISH -> "Respond concisely in crisp English."
                     LanguageMode.URDU -> "Respond concisely in natural Urdu (اردو script)."
                     LanguageMode.ROMAN_URDU -> "Respond concisely in natural Roman Urdu (e.g., 'Ji ..., abhi karta hoon')."
+                    LanguageMode.HINDI -> "Respond concisely in natural Hindi."
                 }
                 val nameRule = GhostPersonaFormatter.buildCustomNameSystemRule(customUserName, languageMode)
                 var reply = ""
@@ -446,11 +451,11 @@ class GhostVoiceService : Service() {
         val orbState = GhostCompanionBus.orbState.value
         val paused = _isPaused.value || orbState == CompanionOrbState.PAUSED
 
-        val pauseOrResumeIntent = PendingIntent.getService(
+        val pauseOrStartIntent = PendingIntent.getService(
             this,
             104,
             Intent(this, GhostVoiceService::class.java).apply {
-                action = if (paused) ACTION_RESUME else ACTION_PAUSE
+                action = if (paused) ACTION_START else ACTION_PAUSE
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -458,14 +463,14 @@ class GhostVoiceService : Service() {
         val title = when (orbState) {
             CompanionOrbState.LISTENING -> "GHOST Hands-Free Listening"
             CompanionOrbState.PAUSED -> "GHOST Voice Paused"
-            CompanionOrbState.THINKING -> "GHOST Processing Command..."
+            CompanionOrbState.THINKING -> "GHOST Thinking..."
             CompanionOrbState.SPEAKING -> "GHOST Speaking..."
             CompanionOrbState.ERROR -> "GHOST Voice Needs Attention"
             CompanionOrbState.IDLE -> "GHOST Hands-Free Ready"
         }
 
         val subtitle = when {
-            paused -> "Microphone paused • Tap Resume or Stop"
+            paused -> "Microphone paused • Tap Start or Stop"
             else -> "Wake word: \"$wakeWord\" • Transparent mic mode"
         }
 
@@ -477,7 +482,7 @@ class GhostVoiceService : Service() {
             .setContentText(subtitle)
             .setOngoing(true)
             .setContentIntent(openIntent)
-            .addAction(0, if (paused) "Resume" else "Pause", pauseOrResumeIntent)
+            .addAction(0, if (paused) "Start" else "Pause", pauseOrStartIntent)
             .addAction(0, "Stop", stopIntent)
             .build()
     }
@@ -488,7 +493,6 @@ class GhostVoiceService : Service() {
         const val ACTION_START = "com.example.voice.START"
         const val ACTION_FOREGROUND_KEEPALIVE = "com.example.voice.KEEPALIVE"
         const val ACTION_PAUSE = "com.example.voice.PAUSE"
-        const val ACTION_RESUME = "com.example.voice.RESUME"
         const val ACTION_STOP = "com.example.voice.STOP"
         const val ACTION_TRIGGER_LISTEN = "com.example.voice.LISTEN"
         const val ACTION_COMPANION_LISTEN = "com.example.voice.COMPANION_LISTEN"
@@ -520,18 +524,6 @@ class GhostVoiceService : Service() {
             context.startService(Intent(context, GhostVoiceService::class.java).apply {
                 action = ACTION_PAUSE
             })
-        }
-
-        fun resume(context: Context, wakeWord: String) {
-            val intent = Intent(context, GhostVoiceService::class.java).apply {
-                action = ACTION_RESUME
-                putExtra(EXTRA_WAKE_WORD, wakeWord)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
         }
 
         fun stop(context: Context) {

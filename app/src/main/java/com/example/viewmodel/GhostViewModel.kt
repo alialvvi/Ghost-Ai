@@ -1,14 +1,18 @@
 package com.example.viewmodel
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.AiEngineMode
+import com.example.ai.ApiConnectionState
 import com.example.ai.GeminiApiConfigUiState
 import com.example.ai.GeminiDiagnosticResult
 import com.example.ai.GhostAiRepository
@@ -71,6 +75,21 @@ data class CommandFeedbackUi(
     val message: String,
     val isSuccess: Boolean,
     val openedSettingsOnly: Boolean = false
+)
+
+enum class GeminiConnectionBadgeState(val label: String) {
+    CONNECTED("Connected"),
+    DISCONNECTED("Disconnected"),
+    ERROR("Error")
+}
+
+data class LiveServiceStatusSummary(
+    val geminiStatus: GeminiConnectionBadgeState,
+    val geminiDetail: String,
+    val webSearchAvailable: Boolean,
+    val youtubeSearchAvailable: Boolean,
+    val visionOcrAvailable: Boolean,
+    val cloudSyncConnected: Boolean
 )
 
 sealed interface PendingSensitiveAction {
@@ -296,6 +315,63 @@ class GhostViewModel(
     private val _commandFeedback = MutableStateFlow<CommandFeedbackUi?>(null)
     val commandFeedback: StateFlow<CommandFeedbackUi?> = _commandFeedback.asStateFlow()
 
+    private val _pendingNavigationRoute = MutableStateFlow<String?>(null)
+    val pendingNavigationRoute: StateFlow<String?> = _pendingNavigationRoute.asStateFlow()
+
+    private val _lastGeminiCallSucceeded = MutableStateFlow<Boolean?>(null)
+    val lastGeminiCallSucceeded: StateFlow<Boolean?> = _lastGeminiCallSucceeded.asStateFlow()
+
+    val liveServiceStatus: StateFlow<LiveServiceStatusSummary> = combine(
+        isOnline,
+        geminiApiConfig,
+        _geminiDiagState,
+        _chatStreamState,
+        settings,
+        _cloudSyncState,
+        _lastGeminiCallSucceeded,
+        screenCaptureActive,
+        accessibilityConnected
+    ) { values ->
+        val online = values[0] as Boolean
+        val apiCfg = values[1] as GeminiApiConfigUiState
+        val diag = values[2] as GeminiDiagnosticResult?
+        val stream = values[3] as AiStreamState
+        val cfg = values[4] as GhostSettings
+        val syncState = values[5] as String
+        val lastCallOk = values[6] as Boolean?
+        val screenCapOn = values[7] as Boolean
+        val a11yOn = values[8] as Boolean
+
+        evaluateLiveServiceStatus(
+            isOnline = online,
+            apiConfig = apiCfg,
+            diagResult = diag,
+            streamState = stream,
+            lastGeminiCallSucceeded = lastCallOk,
+            webSearchCapable = phoneControl.isWebSearchAvailable(),
+            youtubeSearchCapable = phoneControl.isYouTubeSearchAvailable(),
+            hasCameraOrVisionHardware = phoneControl.hasCameraHardware() || screenCapOn || a11yOn,
+            cloudSyncEnabled = cfg.cloudSyncEnabled,
+            hasSignedInUser = Firebase.auth.currentUser != null,
+            cloudSyncState = syncState
+        )
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        LiveServiceStatusSummary(
+            geminiStatus = GeminiConnectionBadgeState.DISCONNECTED,
+            geminiDetail = "Checking Gemini connection...",
+            webSearchAvailable = false,
+            youtubeSearchAvailable = false,
+            visionOcrAvailable = false,
+            cloudSyncConnected = false
+        )
+    )
+
+    fun consumeNavigationRoute() {
+        _pendingNavigationRoute.value = null
+    }
+
     fun setAiEngineMode(mode: AiEngineMode) {
         aiRepo.keyStore.setEngineMode(mode)
         _statusBanner.value = "Switched AI backend to ${mode.label}."
@@ -372,6 +448,7 @@ class GhostViewModel(
                     aiRepo.pingGemini(settings.value.aiModel)
                 }
                 _geminiDiagState.value = res
+                _lastGeminiCallSucceeded.value = res.success
                 logDiagnostic(
                     level = if (res.success) "INFO" else "ERROR",
                     component = "GeminiAPI",
@@ -381,6 +458,7 @@ class GhostViewModel(
                 throw e
             } catch (e: Exception) {
                 val friendly = GhostAiRepository.formatFriendlyError(e)
+                _lastGeminiCallSucceeded.value = false
                 _geminiDiagState.value = GeminiDiagnosticResult(false, activeModelId(), 0L, friendly)
             } finally {
                 _geminiDiagBusy.value = false
@@ -399,10 +477,6 @@ class GhostViewModel(
 
         override fun onPauseListeningFromCompanion() {
             pauseHandsFreeListening()
-        }
-
-        override fun onResumeListeningFromCompanion() {
-            resumeHandsFreeListening()
         }
 
         override fun onStopListeningFromCompanion() {
@@ -469,14 +543,16 @@ class GhostViewModel(
                             GhostPersonaFormatter.formatPausedMessage(cfg.userNickname, cfg.languageMode),
                             null
                         )
-                    stream is AiStreamState.Loading || stream is AiStreamState.Streaming || loopState == VoiceLoopState.PROCESSING ->
-                        Triple(CompanionOrbState.THINKING, "Processing...", null)
+                    stream is AiStreamState.Loading || stream is AiStreamState.Streaming || loopState == VoiceLoopState.THINKING ->
+                        Triple(CompanionOrbState.THINKING, "Thinking...", null)
                     stream is AiStreamState.Error ->
                         Triple(CompanionOrbState.ERROR, "AI error", stream.message)
                     loopState == VoiceLoopState.SPEAKING ->
                         Triple(CompanionOrbState.SPEAKING, "Speaking...", null)
                     cfg.micMuted ->
                         Triple(CompanionOrbState.PAUSED, "Microphone muted", null)
+                    loopState == VoiceLoopState.STOPPED ->
+                        Triple(CompanionOrbState.IDLE, "Stopped • Tap orb to start", null)
                     else ->
                         Triple(
                             CompanionOrbState.IDLE,
@@ -766,7 +842,7 @@ class GhostViewModel(
             }
 
             try {
-                voiceEngine.markProcessing()
+                voiceEngine.markThinking()
                 var finalReply = ""
                 aiRepo.streamChatReply(
                     modelName = cfg.aiModel,
@@ -792,6 +868,7 @@ class GhostViewModel(
                     throw IllegalStateException("Gemini returned an empty response.")
                 }
 
+                _lastGeminiCallSucceeded.value = true
                 if (cfg.userNickname.isNotBlank() && cleanReply.contains(cfg.userNickname, ignoreCase = true)) {
                     nameThrottler.recordExternalNamedReply()
                 }
@@ -818,6 +895,7 @@ class GhostViewModel(
                 val msg = GhostAiRepository.formatFriendlyError(e)
                 Log.e(TAG, "AI chat failed", e)
                 logDiagnostic("ERROR", "GeminiAI", msg)
+                _lastGeminiCallSucceeded.value = false
                 _chatStreamState.value = AiStreamState.Error(msg)
                 database.chatDao().insertMessage(
                     ChatMessageEntity(
@@ -867,8 +945,39 @@ class GhostViewModel(
             is CommandIntent.WakeScreen -> phoneControl.wakeScreenBriefly()
             is CommandIntent.ToggleFlashlight -> phoneControl.toggleFlashlight(intent.enable)
             is CommandIntent.OpenApp -> phoneControl.openAppByNameOrPackage(intent.target)
+            is CommandIntent.NavigateInApp -> {
+                _pendingNavigationRoute.value = intent.route
+                ActionOutcome(true, "Opened ${intent.label}.")
+            }
             is CommandIntent.OpenDialer -> phoneControl.launchDialer(intent.number)
-            is CommandIntent.OpenCamera -> phoneControl.launchSystemCamera()
+            is CommandIntent.OpenCamera -> {
+                val hasCamPerm = ContextCompat.checkSelfPermission(
+                    appContext,
+                    Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+                _pendingNavigationRoute.value = "camera"
+                if (hasCamPerm) {
+                    ActionOutcome(true, "Opened Camera screen.")
+                } else {
+                    ActionOutcome(
+                        success = false,
+                        message = "Camera permission required. Opened Camera screen to request access.",
+                        openedSettingsOnly = true
+                    )
+                }
+            }
+            is CommandIntent.TellTime -> phoneControl.getCurrentFormattedTime()
+            is CommandIntent.StopListening -> {
+                if (speakReply) {
+                    voiceEngine.stopHandsFreeListeningAndKeepVoiceConfirmation()
+                } else {
+                    voiceEngine.stopHandsFreeLoop()
+                }
+                if (handsFreeServiceRunning.value) {
+                    GhostVoiceService.stop(appContext)
+                }
+                ActionOutcome(true, "Stopped listening.")
+            }
             is CommandIntent.TakeScreenshot -> phoneControl.takeScreenshotWithConsent()
             is CommandIntent.OpenNotifications -> phoneControl.openNotificationShade()
             is CommandIntent.OpenQuickSettings -> phoneControl.openQuickSettings()
@@ -1149,24 +1258,6 @@ class GhostViewModel(
 
     fun pauseHandsFreeListening() {
         voiceEngine.pauseHandsFree()
-    }
-
-    fun resumeHandsFreeListening() {
-        if (settings.value.micMuted || GhostCompanionBus.isMicMuted.value) {
-            _statusBanner.value = "Unmute microphone before resuming voice listening."
-            return
-        }
-        val cfg = settings.value
-        GhostVoiceService.start(appContext, cfg.wakeWord, keepAliveOnly = true)
-        if (voiceEngine.isHandsFreeActive.value) {
-            voiceEngine.resumeHandsFree(
-                languageMode = cfg.languageMode,
-                requireWakeWord = cfg.wakeWordRequiredInHandsFree,
-                wakeWord = cfg.wakeWord
-            )
-        } else {
-            startHandsFreeListening()
-        }
     }
 
     fun stopHandsFreeListening() {
@@ -1883,5 +1974,56 @@ class GhostViewModel(
         GhostCompanionBus.registerHandler(null)
         voiceEngine.release()
         super.onCleared()
+    }
+
+    companion object {
+        fun evaluateLiveServiceStatus(
+            isOnline: Boolean,
+            apiConfig: GeminiApiConfigUiState,
+            diagResult: GeminiDiagnosticResult?,
+            streamState: AiStreamState,
+            lastGeminiCallSucceeded: Boolean?,
+            webSearchCapable: Boolean,
+            youtubeSearchCapable: Boolean,
+            hasCameraOrVisionHardware: Boolean,
+            cloudSyncEnabled: Boolean,
+            hasSignedInUser: Boolean,
+            cloudSyncState: String
+        ): LiveServiceStatusSummary {
+            val geminiPair: Pair<GeminiConnectionBadgeState, String> = when {
+                !isOnline -> GeminiConnectionBadgeState.DISCONNECTED to "Disconnected (Offline)"
+                apiConfig.engineMode == AiEngineMode.PERSONAL_API_KEY && !apiConfig.hasSavedKey ->
+                    GeminiConnectionBadgeState.DISCONNECTED to "Disconnected (No Personal Key)"
+                diagResult != null && !diagResult.success ->
+                    GeminiConnectionBadgeState.ERROR to "Error: ${diagResult.detail.take(80)}"
+                streamState is AiStreamState.Error ->
+                    GeminiConnectionBadgeState.ERROR to "Error: ${streamState.message.take(80)}"
+                apiConfig.connectionState == ApiConnectionState.FAILED ->
+                    GeminiConnectionBadgeState.ERROR to "Error: ${apiConfig.statusDetail.take(80)}"
+                lastGeminiCallSucceeded == false ->
+                    GeminiConnectionBadgeState.ERROR to "Error on last request"
+                diagResult?.success == true ||
+                    apiConfig.connectionState == ApiConnectionState.CONNECTED ||
+                    lastGeminiCallSucceeded == true ->
+                    GeminiConnectionBadgeState.CONNECTED to "Connected (${diagResult?.modelUsed ?: apiConfig.personalModelId.ifBlank { "Verified" }})"
+                apiConfig.engineMode == AiEngineMode.FIREBASE_AI_LOGIC ->
+                    GeminiConnectionBadgeState.CONNECTED to "Connected (Firebase AI Logic)"
+                else ->
+                    GeminiConnectionBadgeState.DISCONNECTED to "Key Saved (Tap Test in API Settings)"
+            }
+
+            val geminiOk = geminiPair.first == GeminiConnectionBadgeState.CONNECTED
+            val syncConnected = isOnline && cloudSyncEnabled && hasSignedInUser &&
+                !cloudSyncState.contains("error", ignoreCase = true)
+
+            return LiveServiceStatusSummary(
+                geminiStatus = geminiPair.first,
+                geminiDetail = geminiPair.second,
+                webSearchAvailable = isOnline && webSearchCapable,
+                youtubeSearchAvailable = isOnline && youtubeSearchCapable,
+                visionOcrAvailable = isOnline && geminiOk && hasCameraOrVisionHardware,
+                cloudSyncConnected = syncConnected
+            )
+        }
     }
 }

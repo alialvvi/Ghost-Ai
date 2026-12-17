@@ -421,9 +421,8 @@ class GhostOverlayService : Service() {
         }
 
         val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val btnListen = createOverlayButton(label = "Hands-Free", primary = true) {
+        val btnListen = createOverlayButton(label = "Start", primary = true) {
             when (GhostCompanionBus.orbState.value) {
-                CompanionOrbState.PAUSED -> GhostCompanionBus.dispatchResumeListening(this)
                 CompanionOrbState.LISTENING -> GhostCompanionBus.dispatchStopListening(this)
                 else -> GhostCompanionBus.dispatchStartListening(this)
             }
@@ -432,7 +431,7 @@ class GhostOverlayService : Service() {
 
         val btnPause = createOverlayButton(label = "Pause", primary = false) {
             if (GhostCompanionBus.orbState.value == CompanionOrbState.PAUSED) {
-                GhostCompanionBus.dispatchResumeListening(this)
+                GhostCompanionBus.dispatchStartListening(this)
             } else {
                 GhostCompanionBus.dispatchPauseListening(this)
             }
@@ -598,10 +597,9 @@ class GhostOverlayService : Service() {
 
         listenButton?.text = when (state) {
             CompanionOrbState.LISTENING -> "Stop"
-            CompanionOrbState.PAUSED -> "Resume"
-            else -> "Hands-Free"
+            else -> "Start"
         }
-        pauseButton?.text = if (state == CompanionOrbState.PAUSED) "Resume" else "Pause"
+        pauseButton?.text = if (state == CompanionOrbState.PAUSED) "Start" else "Pause"
         muteButton?.text = if (muted) "Unmute Mic" else "Mute Mic"
     }
 

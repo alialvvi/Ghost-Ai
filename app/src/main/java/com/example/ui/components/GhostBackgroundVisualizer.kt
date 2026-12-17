@@ -57,7 +57,7 @@ fun resolveGhostBackgroundState(
     streamState: AiStreamState,
     voiceError: String?
 ): GhostBackgroundState {
-    val isThinking = voiceLoopState == VoiceLoopState.PROCESSING ||
+    val isThinking = voiceLoopState == VoiceLoopState.THINKING ||
         streamState is AiStreamState.Loading ||
         streamState is AiStreamState.Streaming
 

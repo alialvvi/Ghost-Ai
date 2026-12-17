@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -15,10 +16,14 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.ui.components.GhostBackgroundState
 import com.example.ui.components.GhostBackgroundVisualizer
 import com.example.ui.screens.AuthScreen
+import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.SplashScreen
+import com.example.ui.screens.VoiceAssistantScreen
 import com.example.ui.theme.GhostAiTheme
+import com.example.viewmodel.GhostViewModel
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -129,4 +134,62 @@ class GhostBrandingUiTests {
                 )
         }
     }
+
+    @Test
+    fun dashboardAndVoiceScreens_containNoResumeButtonNoFakeOnlineModeAndShowLiveTelemetry() {
+        ensureTestFirebaseApp()
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val vm = GhostViewModel(context, "ui_test_uid")
+        try {
+            composeTestRule.setContent {
+                GhostAiTheme {
+                    DashboardScreen(viewModel = vm, onNavigate = {})
+                }
+            }
+            composeTestRule.waitForIdle()
+
+            assertEquals(
+                "Dashboard must not render any Resume button or text",
+                0,
+                composeTestRule.onAllNodesWithText("Resume", substring = true, ignoreCase = true)
+                    .fetchSemanticsNodes().size
+            )
+            assertEquals(
+                "Dashboard must not display the hardcoded fake ONLINE MODE claim",
+                0,
+                composeTestRule.onAllNodesWithText("ONLINE MODE: Gemini reasoning", substring = true, ignoreCase = true)
+                    .fetchSemanticsNodes().size
+            )
+            composeTestRule.onNodeWithTag("dashboard_service_status_row").assertExists()
+            composeTestRule.onNodeWithTag("dashboard_voice_telemetry_row").assertExists()
+        } finally {
+            vm.voiceEngine.release()
+        }
+    }
+
+    @Test
+    fun voiceAssistantScreen_containsNoResumeButtonAndShowsHindiLanguageChip() {
+        ensureTestFirebaseApp()
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val vm = GhostViewModel(context, "ui_test_voice_uid")
+        try {
+            composeTestRule.setContent {
+                GhostAiTheme {
+                    VoiceAssistantScreen(viewModel = vm, onBack = {})
+                }
+            }
+            composeTestRule.waitForIdle()
+
+            assertEquals(
+                "Voice Assistant screen must never render a Resume button",
+                0,
+                composeTestRule.onAllNodesWithText("Resume", substring = true, ignoreCase = true)
+                    .fetchSemanticsNodes().size
+            )
+            composeTestRule.onNodeWithText("Hindi (हिन्दी)", substring = true).assertExists()
+        } finally {
+            vm.voiceEngine.release()
+        }
+    }
 }
+

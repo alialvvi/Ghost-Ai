@@ -163,6 +163,7 @@ class GhostAiRepository(context: Context) {
             LanguageMode.ENGLISH -> "Respond primarily in crisp, authoritative English."
             LanguageMode.URDU -> "Respond in natural, clear Urdu (اردو script) with accurate technical terms when needed."
             LanguageMode.ROMAN_URDU -> "Respond in natural Roman Urdu (e.g., 'Bilkul, main abhi check karta hoon...') mixed with clear English tech terms."
+            LanguageMode.HINDI -> "Respond in natural, conversational Hindi (देवनागरी or Roman Hindi matching the user) with accurate technical terms."
         }
         val identityLine = if (customPersonalityPrompt.isNotBlank()) {
             customPersonalityPrompt

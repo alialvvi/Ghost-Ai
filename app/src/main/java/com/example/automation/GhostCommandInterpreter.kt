@@ -14,8 +14,11 @@ sealed interface CommandIntent {
     data class ToggleFlashlight(val enable: Boolean?) : CommandIntent
     data object WakeScreen : CommandIntent
     data class OpenApp(val target: String) : CommandIntent
+    data class NavigateInApp(val route: String, val label: String) : CommandIntent
     data class OpenDialer(val number: String?) : CommandIntent
     data object OpenCamera : CommandIntent
+    data object TellTime : CommandIntent
+    data object StopListening : CommandIntent
     data object TakeScreenshot : CommandIntent
     data object OpenNotifications : CommandIntent
     data object OpenQuickSettings : CommandIntent
@@ -61,14 +64,36 @@ sealed interface CommandIntent {
 
 object GhostCommandInterpreter {
 
+    private fun stripLeadingConnectorWords(raw: String): String {
+        return raw.trim(' ', ':', '.', '?')
+            .replace(Regex("^(for|about|on)\\s+", RegexOption.IGNORE_CASE), "")
+            .trim()
+    }
+
     fun parse(rawInput: String): CommandIntent {
         val text = rawInput.trim()
         val lower = text.lowercase()
 
         return when {
-            // Stop / Cancel
+            // Stop / Pause Voice Listening vs Automation
+            lower == "stop listening" || lower == "stop voice" || lower == "stop mic" ||
+                lower == "stop microphone" || lower == "band karo" || lower == "sunna band karo" ||
+                lower == "pause listening" || lower.contains("सुनना बंद") || lower == "बंद करो" ||
+                lower.contains("سننا بند") ->
+                CommandIntent.StopListening
+
+            // Stop Automation
             lower == "stop" || lower.contains("stop automation") || lower == "bas karo" ->
                 CommandIntent.StopAutomation
+
+            // Tell Current Time
+            lower.contains("tell me the time") || lower.contains("what time is it") ||
+                lower.contains("what is the time") || lower.contains("current time") ||
+                lower == "time" || lower.contains("time kya hai") || lower.contains("time batao") ||
+                lower.contains("kya time hua") || lower.contains("samay kya") || lower.contains("waqt kya") ||
+                lower.contains("waqt bata") || lower.contains("समय") || lower.contains("वक्त") ||
+                lower.contains("وقت") ->
+                CommandIntent.TellTime
 
             // Volume
             lower.contains("volume up") || lower.contains("increase volume") || lower.contains("awaz barhao") ->
@@ -90,10 +115,16 @@ object GhostCommandInterpreter {
                 CommandIntent.SetBrightness(pct)
             }
 
-            // Flashlight
-            lower.contains("flashlight on") || lower.contains("torch on") ->
+            // Flashlight (specific ON/OFF phrases checked before generic toggle)
+            lower.contains("turn on flashlight") || lower.contains("turn flashlight on") ||
+                lower.contains("flashlight on") || lower.contains("torch on") ||
+                lower.contains("turn on torch") || lower.contains("turn torch on") ||
+                lower.contains("flashlight jalao") ->
                 CommandIntent.ToggleFlashlight(true)
-            lower.contains("flashlight off") || lower.contains("torch off") ->
+            lower.contains("turn off flashlight") || lower.contains("turn flashlight off") ||
+                lower.contains("flashlight off") || lower.contains("torch off") ||
+                lower.contains("turn off torch") || lower.contains("turn torch off") ||
+                lower.contains("flashlight band") ->
                 CommandIntent.ToggleFlashlight(false)
             lower.contains("flashlight") || lower.contains("torch") ->
                 CommandIntent.ToggleFlashlight(null)
@@ -152,11 +183,31 @@ object GhostCommandInterpreter {
             lower.contains("security settings") -> CommandIntent.OpenSettings(SettingsPanel.SECURITY)
             lower.contains("app lock") -> CommandIntent.OpenSettings(SettingsPanel.APP_LOCK_OR_DETAILS)
             lower.contains("autostart") -> CommandIntent.OpenSettings(SettingsPanel.AUTOSTART_BATTERY)
-            lower == "open settings" || lower == "settings" || lower == "system settings" ->
+            lower == "system settings" || lower == "open system settings" ||
+                lower == "android settings" || lower == "open android settings" ||
+                lower == "phone settings" || lower == "open phone settings" ||
+                lower == "device settings" ->
                 CommandIntent.OpenSettings(SettingsPanel.MAIN_SETTINGS)
 
+            // In-App GHOST AI Screen Navigation
+            lower == "open settings" || lower == "settings" || lower == "open app settings" ||
+                lower == "go to settings" || lower == "settings kholo" ->
+                CommandIntent.NavigateInApp("settings", "Settings")
+            lower == "open dashboard" || lower == "go to dashboard" || lower == "dashboard" ||
+                lower == "open home" || lower == "go to home" || lower == "dashboard kholo" ->
+                CommandIntent.NavigateInApp("dashboard", "Dashboard")
+            lower == "open chat" || lower == "open ai chat" || lower == "go to chat" ->
+                CommandIntent.NavigateInApp("chat", "AI Chat")
+            lower == "open voice" || lower == "open voice assistant" || lower == "open voice hud" ->
+                CommandIntent.NavigateInApp("voice", "Voice Assistant")
+            lower == "open permissions" || lower == "open permission center" ->
+                CommandIntent.NavigateInApp("permissions", "Permission Center")
+            lower == "open companion" || lower == "open floating companion" ->
+                CommandIntent.NavigateInApp("floating_companion", "Floating Companion")
+
             // Camera & Dialer
-            lower == "open camera" || lower == "launch camera" || lower == "camera kholo" ->
+            lower == "open camera" || lower == "launch camera" || lower == "camera kholo" ||
+                lower == "open the camera" ->
                 CommandIntent.OpenCamera
             lower == "dial" || lower == "dialer" || lower == "open dialer" || lower == "open phone dialer" ->
                 CommandIntent.OpenDialer(null)
@@ -200,22 +251,30 @@ object GhostCommandInterpreter {
 
             // Online Web & YouTube Search
             lower.startsWith("search youtube ") || lower.startsWith("youtube search ") || lower.startsWith("play on youtube ") -> {
-                val query = text.substringAfter("youtube", text.substringAfter(' ')).trim(' ', ':')
+                val ytIdx = lower.indexOf("youtube")
+                val rawAfter = if (ytIdx >= 0) text.substring(ytIdx + "youtube".length) else text.substringAfter(' ')
+                val trimmedAfter = rawAfter.trimStart()
+                val afterSearch = if (trimmedAfter.startsWith("search", ignoreCase = true)) {
+                    trimmedAfter.drop("search".length)
+                } else {
+                    trimmedAfter
+                }
+                val query = stripLeadingConnectorWords(afterSearch)
                 CommandIntent.SearchYouTube(query.ifBlank { text })
             }
             lower.startsWith("youtube ") -> {
-                val query = text.drop(8).trim(' ', ':')
+                val query = stripLeadingConnectorWords(text.drop(8))
                 CommandIntent.SearchYouTube(query.ifBlank { text })
             }
             lower.startsWith("search google ") || lower.startsWith("google ") ||
                 lower.startsWith("search web ") || lower.startsWith("search internet ") ||
                 lower.startsWith("search online ") -> {
-                val query = text.substringAfter(' ').trim()
+                val stripped = text.substringAfter(' ').trim()
                     .removePrefix("google ").removePrefix("Google ")
                     .removePrefix("web ").removePrefix("Web ")
                     .removePrefix("internet ").removePrefix("Internet ")
                     .removePrefix("online ").removePrefix("Online ")
-                    .trim(' ', ':')
+                val query = stripLeadingConnectorWords(stripped)
                 CommandIntent.SearchWeb(query.ifBlank { text })
             }
 

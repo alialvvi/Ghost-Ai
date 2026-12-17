@@ -197,6 +197,20 @@ fun GhostMainShell(
         }
     }
 
+    val pendingNavigationRoute by viewModel.pendingNavigationRoute.collectAsStateWithLifecycle()
+    LaunchedEffect(pendingNavigationRoute) {
+        val targetRoute = pendingNavigationRoute
+        if (!targetRoute.isNullOrBlank()) {
+            showBackCompanionOverlay = false
+            if (targetRoute != currentRoute) {
+                navController.navigate(targetRoute) {
+                    launchSingleTop = true
+                }
+            }
+            viewModel.consumeNavigationRoute()
+        }
+    }
+
     LaunchedEffect(statusBanner) {
         val msg = statusBanner
         if (!msg.isNullOrBlank()) {
@@ -502,7 +516,7 @@ private fun AnimatedBackCompanionOverlay(
     val orbVisualState = remember(isOnline, voiceLoopState, streamState) {
         when {
             voiceLoopState == VoiceLoopState.LISTENING -> GhostAssistantState.LISTENING
-            voiceLoopState == VoiceLoopState.PROCESSING ||
+            voiceLoopState == VoiceLoopState.THINKING ||
                 streamState is AiStreamState.Loading ||
                 streamState is AiStreamState.Streaming -> GhostAssistantState.THINKING
             voiceLoopState == VoiceLoopState.SPEAKING -> GhostAssistantState.SPEAKING
@@ -514,8 +528,9 @@ private fun AnimatedBackCompanionOverlay(
     val statusLabel = when {
         voiceLoopState == VoiceLoopState.LISTENING -> "LISTENING HANDS-FREE"
         voiceLoopState == VoiceLoopState.PAUSED || isHandsFreePaused -> "PAUSED"
-        voiceLoopState == VoiceLoopState.PROCESSING || streamState is AiStreamState.Loading -> "PROCESSING"
+        voiceLoopState == VoiceLoopState.THINKING || streamState is AiStreamState.Loading -> "THINKING"
         voiceLoopState == VoiceLoopState.SPEAKING -> "SPEAKING"
+        voiceLoopState == VoiceLoopState.STOPPED -> "STOPPED"
         !isOnline -> "OFFLINE READY"
         else -> "GHOST AI COMPANION"
     }
@@ -591,9 +606,8 @@ private fun AnimatedBackCompanionOverlay(
                         PackageManager.PERMISSION_GRANTED
                     when {
                         !hasMic -> micLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                        isHandsFreePaused -> viewModel.resumeHandsFreeListening()
-                        isHandsFreeActive -> viewModel.pauseHandsFreeListening()
-                        else -> viewModel.startHandsFreeListening()
+                        isHandsFreePaused || !isHandsFreeActive -> viewModel.startHandsFreeListening()
+                        else -> viewModel.pauseHandsFreeListening()
                     }
                 },
                 modifier = Modifier.testTag("back_companion_orb")
@@ -612,7 +626,7 @@ private fun AnimatedBackCompanionOverlay(
                 val level = when {
                     isListening -> rms.coerceAtLeast(0.28f)
                     isSpeaking -> rms.coerceAtLeast(0.58f)
-                    voiceLoopState == VoiceLoopState.PROCESSING -> 0.38f
+                    voiceLoopState == VoiceLoopState.THINKING -> 0.38f
                     isHandsFreePaused -> 0.06f
                     else -> 0.14f
                 }
@@ -656,14 +670,12 @@ private fun AnimatedBackCompanionOverlay(
             ) {
                 GhostPrimaryButton(
                     text = when {
-                        isHandsFreePaused -> "Resume"
-                        isHandsFreeActive -> "Pause"
-                        else -> "Hands-Free"
+                        isHandsFreePaused || !isHandsFreeActive -> "Start"
+                        else -> "Pause"
                     },
                     icon = when {
-                        isHandsFreePaused -> Icons.Outlined.PlayArrow
-                        isHandsFreeActive -> Icons.Outlined.Pause
-                        else -> Icons.Outlined.Mic
+                        isHandsFreePaused || !isHandsFreeActive -> Icons.Outlined.Mic
+                        else -> Icons.Outlined.Pause
                     },
                     modifier = Modifier.weight(1f),
                     testTag = "back_companion_primary_btn",
@@ -672,9 +684,8 @@ private fun AnimatedBackCompanionOverlay(
                             PackageManager.PERMISSION_GRANTED
                         when {
                             !hasMic -> micLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                            isHandsFreePaused -> viewModel.resumeHandsFreeListening()
-                            isHandsFreeActive -> viewModel.pauseHandsFreeListening()
-                            else -> viewModel.startHandsFreeListening()
+                            isHandsFreePaused || !isHandsFreeActive -> viewModel.startHandsFreeListening()
+                            else -> viewModel.pauseHandsFreeListening()
                         }
                     }
                 )

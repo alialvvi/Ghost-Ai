@@ -255,12 +255,10 @@ fun FloatingCompanionScreen(
                     GhostPrimaryButton(
                         text = when (orbState) {
                             CompanionOrbState.LISTENING -> "Stop Listening"
-                            CompanionOrbState.PAUSED -> "Resume Voice"
-                            else -> "Hands-Free"
+                            else -> "Start Hands-Free"
                         },
                         icon = when (orbState) {
                             CompanionOrbState.LISTENING -> Icons.Outlined.StopCircle
-                            CompanionOrbState.PAUSED -> Icons.Outlined.PlayArrow
                             else -> Icons.Outlined.Mic
                         },
                         modifier = Modifier.weight(1f),
@@ -268,19 +266,18 @@ fun FloatingCompanionScreen(
                         onClick = {
                             when {
                                 orbState == CompanionOrbState.LISTENING -> GhostCompanionBus.dispatchStopListening(context)
-                                orbState == CompanionOrbState.PAUSED && micGranted -> GhostCompanionBus.dispatchResumeListening(context)
                                 micGranted -> GhostCompanionBus.dispatchStartListening(context)
                                 else -> micLauncher.launch(Manifest.permission.RECORD_AUDIO)
                             }
                         }
                     )
                     GhostOutlinedButton(
-                        text = if (orbState == CompanionOrbState.PAUSED) "Resume" else "Pause",
+                        text = if (orbState == CompanionOrbState.PAUSED) "Start" else "Pause",
                         icon = if (orbState == CompanionOrbState.PAUSED) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
                         modifier = Modifier.weight(1f).testTag("companion_pause_button"),
                         onClick = {
                             if (orbState == CompanionOrbState.PAUSED) {
-                                if (micGranted) GhostCompanionBus.dispatchResumeListening(context)
+                                if (micGranted) GhostCompanionBus.dispatchStartListening(context)
                                 else micLauncher.launch(Manifest.permission.RECORD_AUDIO)
                             } else {
                                 GhostCompanionBus.dispatchPauseListening(context)

@@ -18,6 +18,7 @@ object GhostPersonaFormatter {
         val example = when (languageMode) {
             LanguageMode.ROMAN_URDU -> "\"Ji $clean, main sun raha hoon.\" or \"Bilkul $clean, abhi check karta hoon.\""
             LanguageMode.URDU -> "\"جی $clean، میں سن رہا ہوں۔\" or \"بالکل $clean، ابھی دیکھتا ہوں۔\""
+            LanguageMode.HINDI -> "\"जी $clean, मैं सुन रहा हूँ।\" or \"बिल्कुल $clean, अभी देखता हूँ।\""
             LanguageMode.ENGLISH -> "\"Yes $clean, I'm listening.\" or \"Got it, $clean.\""
         }
         return """
@@ -41,6 +42,7 @@ object GhostPersonaFormatter {
         return when (languageMode) {
             LanguageMode.URDU -> "السلام علیکم، $name"
             LanguageMode.ROMAN_URDU -> "Assalam-o-Alaikum, $name"
+            LanguageMode.HINDI -> "नमस्ते, $name"
             LanguageMode.ENGLISH -> {
                 val period = when {
                     hourOfDay < 12 -> "Good morning"
@@ -57,6 +59,7 @@ object GhostPersonaFormatter {
         return when (languageMode) {
             LanguageMode.ROMAN_URDU -> if (clean.isNotEmpty()) "Ji $clean, main sun raha hoon." else "Ji, main sun raha hoon."
             LanguageMode.URDU -> if (clean.isNotEmpty()) "جی $clean، میں سن رہا ہوں۔" else "جی، میں سن رہا ہوں۔"
+            LanguageMode.HINDI -> if (clean.isNotEmpty()) "जी $clean, मैं सुन रहा हूँ।" else "जी, मैं सुन रहा हूँ।"
             LanguageMode.ENGLISH -> if (clean.isNotEmpty()) "Yes $clean, I'm listening." else "Yes, I'm listening."
         }
     }
@@ -66,6 +69,7 @@ object GhostPersonaFormatter {
         return when (languageMode) {
             LanguageMode.ROMAN_URDU -> if (clean.isNotEmpty()) "Theek hai $clean, pause kar diya hai." else "Hands-free listening paused."
             LanguageMode.URDU -> if (clean.isNotEmpty()) "ٹھیک ہے $clean، میں نے آواز روک دی ہے۔" else "آواز عارضی طور پر بند ہے۔"
+            LanguageMode.HINDI -> if (clean.isNotEmpty()) "ठीक है $clean, सुनना अभी रोक दिया है।" else "सुनना अस्थायी रूप से रुका है।"
             LanguageMode.ENGLISH -> if (clean.isNotEmpty()) "Paused for now, $clean." else "Hands-free paused."
         }
     }
@@ -82,6 +86,11 @@ object GhostPersonaFormatter {
                 "جی $clean، میں سن رہا ہوں۔ گھوسٹ اے آئی کی قدرتی آواز تیار ہے، بتائیے کیا حکم ہے؟"
             } else {
                 "السلام علیکم۔ میں گھوسٹ اے آئی ہوں، آپ کا نیچرل میل وائس اسسٹنٹ۔"
+            }
+            LanguageMode.HINDI -> if (clean.isNotEmpty()) {
+                "जी $clean, मैं सुन रहा हूँ। घोस्ट एआई की पुरुष आवाज़ तैयार है, बताइए क्या मदद करूँ?"
+            } else {
+                "नमस्ते। मैं घोस्ट एआई हूँ, आपका वॉइस असिस्टेंट तैयार है।"
             }
             LanguageMode.ENGLISH -> if (clean.isNotEmpty()) {
                 "Yes $clean, I'm listening. Natural male voice synthesis is active and ready whenever you need me."
@@ -115,6 +124,7 @@ object GhostPersonaFormatter {
         return when (languageMode) {
             LanguageMode.ROMAN_URDU -> "Ji $clean — $trimmed"
             LanguageMode.URDU -> "جی $clean، $trimmed"
+            LanguageMode.HINDI -> "जी $clean, $trimmed"
             LanguageMode.ENGLISH -> "Done, $clean. $trimmed"
         }
     }

@@ -17,7 +17,8 @@ private val Context.ghostDataStore: DataStore<Preferences> by preferencesDataSto
 enum class LanguageMode(val label: String, val localeTag: String) {
     ENGLISH("English", "en-US"),
     URDU("Urdu (اردو)", "ur-PK"),
-    ROMAN_URDU("Roman Urdu", "en-PK")
+    ROMAN_URDU("Roman Urdu", "en-PK"),
+    HINDI("Hindi (हिन्दी)", "hi-IN")
 }
 
 data class GhostSettings(
